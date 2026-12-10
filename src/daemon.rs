@@ -18,7 +18,7 @@ use crate::anchors::Rect;
 use crate::backend::{self, Backend, Input, Trigger};
 use crate::machine::{reduce, Effect, Event, Key, Keyboard, State, Turn};
 use crate::model::{self, ModelConfig};
-use crate::source::{Format, UiSource};
+use crate::source::UiSource;
 use crate::view::{Card, Press, View};
 
 /// Where `ask` finds the daemon.
@@ -90,7 +90,6 @@ pub struct DaemonOptions {
     pub capture_cmd: Option<String>,
     pub socket: PathBuf,
     pub replies: Replies,
-    pub format: Format,
 }
 
 enum ModelMsg {
@@ -110,7 +109,7 @@ pub struct Daemon {
     state: State,
     visible: bool,
     keyboard: Keyboard,
-    source: Option<Box<dyn UiSource>>,
+    source: Option<UiSource>,
     request: Option<Request2>,
     generation: u64,
     tx: Sender<(u64, ModelMsg)>,
@@ -300,7 +299,7 @@ impl Daemon {
                     queue.push(next);
                 }
             }
-            self.sync_view();
+            self.sync_view()?;
         }
         Ok(())
     }
@@ -310,8 +309,8 @@ impl Daemon {
             return;
         }
         if let Some(source) = self.source.as_mut() {
-            if let Some(doc) = source.push(t) {
-                if let Err(e) = self.view.show_reply(&doc) {
+            if let Some(tree) = source.push(t) {
+                if let Err(e) = self.view.show_reply(&tree, false) {
                     eprintln!("weaver-overlay: partial reply not drawable yet: {e}");
                 }
             }
@@ -353,7 +352,7 @@ impl Daemon {
                 Ok(None)
             }
             Effect::Ask { turns } => {
-                self.source = Some(self.opts.format.source()?);
+                self.source = Some(UiSource::default());
                 self.spawn_request(turns);
                 Ok(None)
             }
@@ -424,37 +423,33 @@ impl Daemon {
     }
 
     /// Make the view show the state.
-    fn sync_view(&mut self) {
+    fn sync_view(&mut self) -> Result<(), String> {
         self.dirty = true;
-        let set_err = |view: &mut View, msg: String| view.set(Card::Error(msg), vec![]);
-        match &self.state {
-            State::Idle | State::Capturing { .. } | State::Dismissing => {}
+        let shown = match &self.state {
+            State::Idle | State::Capturing { .. } | State::Dismissing | State::Streaming { .. } => Ok(()),
             State::Interacting { input, turns, .. } => {
                 let question = (!turns.is_empty()).then(|| self.state.question().map(str::to_owned)).flatten();
-                self.view.set(Card::Prompt { input: input.clone(), question }, vec![]);
+                self.view.set(Card::Prompt { input: input.clone(), question }, vec![])
             }
             State::Asking { .. } => {
                 let q = self.state.question().unwrap_or_default().to_owned();
-                self.view.set(Card::Thinking { question: q }, vec![]);
+                self.view.set(Card::Thinking { question: q }, vec![])
             }
-            State::Streaming { .. } => {}
-            State::Showing { .. } => {
-                if let Some(source) = self.source.take() {
-                    match source.finish() {
-                        Ok(doc) => {
-                            if let Err(e) = self.view.show_reply(&doc) {
-                                set_err(&mut self.view, e);
-                            }
-                        }
-                        Err(e) => set_err(&mut self.view, format!("the model's reply is not a valid document: {e}")),
-                    }
-                }
-            }
+            State::Showing { .. } => match self.source.take() {
+                Some(source) => source
+                    .finish()
+                    .map_err(|e| format!("the model's reply is not valid OpenUI Lang: {e}"))
+                    .and_then(|tree| self.view.show_reply(&tree, true)),
+                None => Ok(()),
+            },
             State::Error { message } => {
                 eprintln!("weaver-overlay: {message}");
-                set_err(&mut self.view, message.clone());
+                Err(message.clone())
             }
-        }
+        };
+        // The error card is drawn with the same panel; if even that fails
+        // (Inter missing), the daemon can't show anything and stops.
+        shown.or_else(|e| self.view.set(Card::Error(e), vec![]))
     }
 
     fn tick(&mut self, dt: f64) -> Result<(), String> {

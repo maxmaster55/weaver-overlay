@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use resvg::tiny_skia::{Pixmap, PixmapPaint, Transform};
 
-use crate::source::{Format, UiSource};
+use crate::source::UiSource;
 use crate::view::{Card, View};
 
 pub struct RenderOptions {
@@ -29,7 +29,7 @@ pub fn load_png(path: &Path) -> Result<Pixmap, String> {
 pub fn render(opts: &RenderOptions) -> Result<usize, String> {
     let shot = load_png(&opts.screenshot)?;
     let reply = std::fs::read_to_string(&opts.reply).map_err(|e| format!("{}: {e}", opts.reply.display()))?;
-    let mut source: Box<dyn UiSource> = Format::from_path(&opts.reply)?.source()?;
+    let mut source = UiSource::default();
     std::fs::create_dir_all(&opts.out).map_err(|e| format!("{}: {e}", opts.out.display()))?;
 
     let mut view = View::new(shot.width(), shot.height());
@@ -45,21 +45,21 @@ pub fn render(opts: &RenderOptions) -> Result<usize, String> {
     };
 
     // The thinking card, as the live overlay shows before the first token.
-    view.set(Card::Thinking { question: opts.question.clone() }, vec![]);
+    view.set(Card::Thinking { question: opts.question.clone() }, vec![])?;
     for _ in 0..(opts.fps / 2) {
         view.advance(dt);
         write(&view)?;
     }
     let chars: Vec<char> = reply.chars().collect();
     for chunk in chars.chunks(opts.chars_per_frame.max(1)) {
-        if let Some(doc) = source.push(&chunk.iter().collect::<String>()) {
-            view.show_reply(&doc)?;
+        if let Some(tree) = source.push(&chunk.iter().collect::<String>()) {
+            view.show_reply(&tree, false)?;
         }
         view.advance(dt);
         write(&view)?;
     }
-    let doc = source.finish()?;
-    view.show_reply(&doc)?;
+    let tree = source.finish()?;
+    view.show_reply(&tree, true)?;
     let mut settle = 0;
     while view.advance(dt) && settle < opts.fps * 5 {
         write(&view)?;
@@ -92,13 +92,10 @@ mod tests {
         let mut px = Pixmap::new(800, 500).unwrap();
         px.fill(resvg::tiny_skia::Color::from_rgba8(40, 60, 90, 255));
         px.save_png(&shot).unwrap();
-        let reply = dir.join("reply.json");
+        let reply = dir.join("reply.oui");
         std::fs::write(
             &reply,
-            r#"{"version":"1.0","document_id":"r","revision":1,"root":{"id":"page","type":"page","children":[
-              {"id":"h","type":"highlight","props":{"x":40,"y":60,"w":120,"h":40,"label":"Here"}},
-              {"id":"s","type":"step","props":{"n":1,"x":60,"y":200,"text":"Click it"}},
-              {"id":"t","type":"header","props":{"title":"Do this"}}]}}"#,
+            "root = Card([h, s, CardHeader(\"Do this\")])\nh = Highlight(40, 60, 120, 40, \"Here\")\ns = Step(1, 60, 200, \"Click it\")\n",
         )
         .unwrap();
         let out = dir.join("frames");

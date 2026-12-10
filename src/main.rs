@@ -7,9 +7,8 @@ use weaver_overlay::backend::Kind;
 use weaver_overlay::daemon::{self, Daemon, DaemonOptions, Replies, Request};
 use weaver_overlay::headless::{self, RenderOptions};
 use weaver_overlay::model::ModelConfig;
-use weaver_overlay::source::Format;
 
-/// A generative-UI assistant drawn over your desktop.
+/// An OpenUI assistant drawn over your desktop.
 #[derive(Parser)]
 #[command(version)]
 struct Cli {
@@ -80,7 +79,7 @@ enum Cmd {
     Render {
         #[arg(long)]
         screenshot: PathBuf,
-        /// A .json (weaver_ui) or .oui (OpenUI Lang, `openui` feature) reply.
+        /// A reply in OpenUI Lang (.oui), as the model would stream it.
         #[arg(long)]
         reply: PathBuf,
         #[arg(long)]
@@ -106,14 +105,6 @@ fn backend_kind(explicit: Option<Kind>) -> Result<Kind, String> {
     }
 }
 
-fn reply_format() -> Format {
-    if cfg!(feature = "openui") {
-        Format::OpenUi
-    } else {
-        Format::WeaverJson
-    }
-}
-
 fn run(cli: Cli) -> Result<(), String> {
     match cli.cmd {
         Cmd::Daemon { backend, hotkey, capture_cmd, canned_reply, canned_rate, socket } => {
@@ -128,7 +119,6 @@ fn run(cli: Cli) -> Result<(), String> {
                 capture_cmd,
                 socket: daemon::socket_path(socket.as_deref())?,
                 replies,
-                format: reply_format(),
             };
             let mut d = Daemon::start(opts)?;
             eprintln!("{}", d.describe());

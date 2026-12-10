@@ -7,7 +7,7 @@ use std::sync::Arc;
 use base64::Engine as _;
 use serde_json::{json, Value};
 
-use crate::anchors;
+use crate::library;
 use crate::machine::Turn;
 
 /// Endpoint settings, from the environment.
@@ -45,29 +45,34 @@ impl ModelConfig {
     }
 }
 
-/// The system prompt: the UI language, the anchor components and the screen.
+/// The system prompt: OpenUI Lang, the components the overlay draws (the
+/// screen anchors among them) and the screen.
 pub fn system_prompt(width: u32, height: u32) -> String {
     format!(
         "You are an assistant that lives on top of the user's Linux desktop. Each user turn comes with a \
 screenshot of their whole screen ({width}x{height} pixels). Answer by drawing UI over the screen.\n\n\
-Reply with exactly ONE JSON document and nothing else (no prose, no code fences).\n\n{catalog}\n\
-Screen anchors (extra leaf components; coordinates are pixels in the screenshot, origin top-left):\n\
-- highlight {{x*, y*, w*, h*, label}}: a box around something on screen, with a short caption.\n\
-- arrow {{from_x*, from_y*, to_x*, to_y*}}: an arrow pointing at something.\n\
-- step {{n*, x*, y*, text*}}: a numbered marker at (x, y) with a one-line instruction.\n\
-Put the anchors first in the page so they appear before the text. Everything that is not an anchor \
-becomes a card that floats next to the anchors, so keep it short: a header, one or two lines of text, \
-and at most a few buttons. A text line does not wrap and is cut at about 48 characters: \
-split longer sentences into several text nodes.\n\n\
-Buttons continue the conversation: give them \
-\"actions\": [{{\"on\": \"press\", \"action\": {{\"kind\": \"invoke_registered_command\", \"command_id\": \"{cmd}\", \
-\"args\": {{\"message\": \"what the user is asking by pressing it\"}}}}}}]. No other command exists. \
-The next turn brings a fresh screenshot, so a button like \"I did it, what next?\" lets you check the screen \
-and draw the next step.\n\n\
+Reply in OpenUI Lang and nothing else: one statement per line, `name = Component(args...)`, arguments \
+by position in the order shown below, strings in double quotes. The first statement is \
+`root = Card([...])`; children can be written inline or as references to statements defined later, \
+which lets the UI appear while you are still writing.\n\n\
+Components:\n{signatures}\n\n\
+Highlight, Arrow and Step are screen anchors: coordinates are pixels in the screenshot, origin top-left. \
+They are drawn on the screen itself, not in the card. Put them first in root's children so they appear \
+before the text. Everything else becomes a card that floats next to the anchors, so keep it short: \
+a CardHeader, a line or two of TextContent, maybe Steps or a Callout, and at most a few Buttons.\n\n\
+Buttons continue the conversation: `Button(\"I did it, what next?\", @ToAssistant(\"I did it, what next?\"))`. \
+@ToAssistant is the only action. The next turn brings a fresh screenshot, so a button like that \
+lets you check the screen and draw the next step.\n\n\
 Be precise: only point at things you can actually see in the screenshot. If you can't find it, say so in \
-the card and draw no anchors.",
-        catalog = anchors::catalog().prompt(),
-        cmd = crate::view::TO_ASSISTANT,
+the card and draw no anchors.\n\n\
+Example:\n\
+root = Card([hl, step, head, body, actions])\n\
+hl = Highlight(1650, 8, 40, 32, \"Network\")\n\
+step = Step(1, 1670, 60, \"Click the network icon\")\n\
+head = CardHeader(\"Connect to Wi-Fi\", \"Two clicks\")\n\
+body = TextContent(\"Open the network menu in the top bar, then pick your network.\")\n\
+actions = Buttons([Button(\"Done, what next?\", @ToAssistant(\"I opened it, what next?\"))])",
+        signatures = library::signatures(),
     )
 }
 
