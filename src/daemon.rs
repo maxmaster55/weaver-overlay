@@ -119,7 +119,6 @@ pub struct Daemon {
     backend: Box<dyn Backend>,
     view: View,
     state: State,
-    visible: bool,
     source: Option<UiSource>,
     request: Option<Request2>,
     generation: u64,
@@ -173,7 +172,6 @@ impl Daemon {
             view: View::new(w, h),
             backend,
             state: State::Idle,
-            visible: false,
             source: None,
             request: None,
             generation: 0,
@@ -207,7 +205,7 @@ impl Daemon {
         let mut last = Instant::now();
         while !self.quit {
             self.backend.flush()?;
-            let animating = self.visible && self.dirty;
+            let animating = self.state.on_screen() && self.dirty;
             let timeout = animating.then_some(Timespec {
                 tv_sec: 0,
                 tv_nsec: frame.as_nanos() as i64,
@@ -326,13 +324,14 @@ impl Daemon {
                 _ => None,
             };
             let state = std::mem::replace(&mut self.state, State::Idle);
+            let was_shown = state.on_screen();
             let (state, effects) = reduce(state, event);
             self.state = state;
             if let Some(t) = token {
                 self.on_token(&t);
             }
             for effect in effects {
-                if let Some(next) = self.run_effect(effect)? {
+                if let Some(next) = self.run_effect(effect, was_shown)? {
                     queue.push(next);
                 }
             }
@@ -351,13 +350,13 @@ impl Daemon {
         }
     }
 
-    /// Run one effect; a capture produces the next event.
-    fn run_effect(&mut self, effect: Effect) -> Result<Option<Event>, String> {
+    /// Run one effect; a capture produces the next event. `was_shown` is
+    /// whether the overlay was mapped before the transition that asked for it.
+    fn run_effect(&mut self, effect: Effect, was_shown: bool) -> Result<Option<Event>, String> {
         match effect {
             Effect::HideOverlay => {
-                if self.visible {
+                if was_shown {
                     self.backend.hide()?;
-                    self.visible = false;
                     self.view.forget_frame();
                 }
                 Ok(None)
@@ -382,7 +381,6 @@ impl Daemon {
             }
             Effect::ShowOverlay(keyboard) => {
                 self.backend.show(keyboard)?;
-                self.visible = true;
                 self.dirty = true;
                 Ok(None)
             }
@@ -417,8 +415,12 @@ impl Daemon {
         let tx = self.tx.clone();
         let wake = Arc::new(self.wake_tx.try_clone().expect("dup of a socketpair end"));
         let send = move |m: ModelMsg| {
-            let _ = tx.send((generation, m));
-            let _ = (&*wake).write(&[1]);
+            // Both fail only once the daemon is gone, when nobody is left to tell.
+            if tx.send((generation, m)).is_ok() {
+                if let Err(e) = (&*wake).write(&[1]) {
+                    eprintln!("weaver-overlay: waking the daemon: {e}");
+                }
+            }
         };
         let (w, h) = self.backend.size();
         let job: Box<dyn FnOnce() -> Result<(), String> + Send> = match &self.opts.replies {
@@ -487,6 +489,7 @@ impl Daemon {
                 let q = self.state.question().unwrap_or_default().to_owned();
                 self.view.set(Card::Thinking { question: q }, vec![])
             }
+            // `None` once the final reply is drawn: later events in Showing redraw nothing new.
             State::Showing { .. } => match self.source.take() {
                 Some(source) => source
                     .finish()
@@ -505,7 +508,7 @@ impl Daemon {
     }
 
     fn tick(&mut self, dt: f64) -> Result<(), String> {
-        if !self.visible || !self.dirty {
+        if !self.state.on_screen() || !self.dirty {
             return Ok(());
         }
         // Tokens arrive faster than frames: parse what came in since the last frame once.

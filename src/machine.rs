@@ -139,6 +139,13 @@ impl State {
     }
 
     /// The question currently being answered.
+    /// Whether the overlay is mapped in this state. Every transition into a
+    /// state where this is false emits `HideOverlay`, and every one out of it
+    /// `ShowOverlay`.
+    pub fn on_screen(&self) -> bool {
+        !matches!(self, State::Idle | State::Capturing { .. })
+    }
+
     pub fn question(&self) -> Option<&str> {
         self.turns().iter().rev().find_map(|t| match t {
             Turn::User { text, .. } => Some(text.as_str()),
@@ -607,6 +614,18 @@ mod tests {
             ],
         ];
         for script in scripts {
+            let mut s = State::Idle;
+            for e in script.clone() {
+                let shown = s.on_screen();
+                let (next, fx) = reduce(s, e);
+                if shown && !next.on_screen() {
+                    assert!(fx.iter().any(|f| matches!(f, Effect::HideOverlay)), "{fx:?}");
+                }
+                if !shown && next.on_screen() {
+                    assert!(fx.iter().any(|f| matches!(f, Effect::ShowOverlay(_))), "{fx:?}");
+                }
+                s = next;
+            }
             let (_, fx) = run(State::Idle, script);
             for (i, e) in fx.iter().enumerate() {
                 if matches!(e, Effect::Capture) {
