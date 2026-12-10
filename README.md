@@ -81,8 +81,8 @@ weaver-overlay daemon --capture-cmd 'spectacle -b -n -f -o {out}'
 The card is an [openui-native](../openui-native/README.md) `Surface`: OpenUI's
 components in OpenUI's dark tokens. Replies are parsed and evaluated by
 openui-lang, so `$state`, expressions and forms work as in OpenUI. The overlay
-provides no tools: a reply that calls `Query`/`Mutation` panics (openui-native's
-`NoTools`), which stops the daemon.
+provides no tools: a `Query`/`Mutation` in a reply logs an error and evaluates
+as "no such tool" (openui-native's `NoTools`); the daemon keeps running.
 
 | Component | Drawn |
 |---|---|
