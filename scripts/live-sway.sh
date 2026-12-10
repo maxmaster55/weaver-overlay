@@ -4,9 +4,9 @@
 # (outside), and always kill both at the end.
 #   stage=baseline only starts sway + takes a baseline (to pick anchor coordinates).
 set -euo pipefail
-cd "$(dirname "$0")/../../.."
+cd "$(dirname "$0")/.."
 BIN=$PWD/target/release/weaver-overlay
-REPLY=${REPLY:-$PWD/crates/weaver-overlay/examples/sway-terminal.oui}
+REPLY=${REPLY:-$PWD/examples/sway-terminal.oui}
 OUT=${OUT:-$PWD/shots}
 SOCK=$PWD/ov-wl.sock
 LOG=$PWD/overlay.log

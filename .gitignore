@@ -1,0 +1,5 @@
+target/
+/shots/
+*.sock
+*.log
+sway-test.conf

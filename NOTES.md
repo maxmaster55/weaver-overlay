@@ -23,7 +23,7 @@ The overlay's own reply reader (`lang.rs`, `openui.rs`), its stand-in panel
 
 ## Unsafe code
 
-The workspace sets `unsafe_code = "forbid"` and this crate inherits it. Only
+`Cargo.toml` sets `unsafe_code = "deny"`. Only
 `src/backend/wayland.rs` opts out (`#![allow(unsafe_code)]`): it maps the shm
 pool and the compositor's keymap fd and calls libxkbcommon. Every `unsafe`
 block there carries a `SAFETY:` comment. Nothing else in the crate may use

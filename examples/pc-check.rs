@@ -1,6 +1,6 @@
 //! Live XTest/clipboard check for a nested display (Xephyr). Not a unit test.
 //!
-//!   DISPLAY=:5 cargo run -p weaver-overlay --example pc-check
+//!   DISPLAY=:5 cargo run --example pc-check
 
 use std::process::{Command, Stdio};
 use std::thread;

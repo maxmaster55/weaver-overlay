@@ -1,46 +1,110 @@
 # weaver-overlay
 
-Ask about your screen, get an answer drawn on top of it. A hotkey captures the
-screen and sends it to a vision model. The model answers in
-[OpenUI Lang](https://github.com/thesysdev/openui) (the spec is
-`spec/language.md` in that repo), and the overlay draws the reply
-as it streams in:
+**Press Super+A and ask anything.** weaver-overlay is a desktop agent for Linux.
+It answers with live, native [OpenUI](https://github.com/thesysdev/openui) cards
+drawn over your desktop, and the cards stream in as the model writes them.
 
-- the OpenUI components go in a floating card, in OpenUI's dark look (Inter,
-  accent `#155dfc`);
-- `Highlight`, `Arrow` and `Step` anchors are drawn on the screen itself,
-  pointing at what the answer talks about.
+- **Ask anything.** Explain something, draft text, design a UI, convert units,
+  check the weather or the news. The answer is a card built for it (forecast,
+  table, chart, steps, form), not a wall of text.
+- **It does things.** The agent can fetch live data, run commands, write files,
+  and control the PC: paste text, press keys, click, scroll, open URLs.
+  **Every action waits for your OK on a permission card.**
+- **The screen stays private unless you ask.** A screenshot goes to the model
+  only when your question is about the screen ("what's this error?", "where do I
+  click?") or during a task you allowed to drive the desktop.
+- **X11 and Wayland.** It runs on any X11 window manager and on wlr-layer-shell
+  compositors (sway, Hyprland, niri). See the table below.
 
-The demo GIF is build output and is not committed. Render it over any
-screenshot (use a test screen, not your real desktop):
+> 🎬 **Demo video:** _coming soon_
+
+The cards are drawn by [**openui-weaver**](https://github.com/maxmaster55/openui-weaver),
+a native Rust renderer for OpenUI Lang. Its `openui-lang` crate parses and
+evaluates replies, and `openui-native` draws them. This repo is the desktop
+agent built on top of it.
+
+## Requirements
+
+- Linux with X11, or a Wayland compositor with wlr-layer-shell (see below)
+- A recent stable Rust toolchain to build
+- `libxkbcommon` (loaded at runtime)
+- The **Inter** font (`Inter-{Regular,Medium,SemiBold}.ttf`, for example in
+  `~/.local/share/fonts`). The overlay refuses to start without it rather than
+  draw OpenUI in another font.
+- An API key for any **OpenAI-compatible** chat endpoint. Use a vision model if
+  you want it to read the screen.
+- On Wayland, PC actions need `wtype` or `ydotool`, plus `wl-copy`, on `PATH`.
+  `open_url` uses `xdg-open`.
+
+## Install
 
 ```sh
-cargo run --release -p weaver-overlay -- render --screenshot shot.png \
-  --reply crates/weaver-overlay/examples/wifi-mint.oui --out target/overlay-frames
-ffmpeg -framerate 30 -i target/overlay-frames/frame-%04d.png \
-  -vf "split[a][b];[a]palettegen[p];[b][p]paletteuse" crates/weaver-overlay/assets/demo.gif
+cargo install --git https://github.com/maxmaster55/weaver-overlay
 ```
+
+Or from a clone: `cargo build --release` (the binary lands in `target/release/weaver-overlay`).
 
 ## Run
 
 ```sh
-export NEBIUS_API_KEY=...          # or WEAVER_OVERLAY_KEY_VAR=NAME_OF_YOUR_VAR
-cargo run --release -p weaver-overlay -- daemon
-weaver-overlay ask "how do I connect to wifi?"   # or press the hotkey / your bind
+export NEBIUS_API_KEY=...              # or point WEAVER_OVERLAY_KEY_VAR at your own variable
+weaver-overlay daemon                  # X11: grabs Super+A
+weaver-overlay ask "what's the weather in Cairo?"   # or press the hotkey / your compositor bind
 ```
 
-- The model defaults to `Qwen/Qwen2.5-VL-72B-Instruct` on Nebius. Point it
-  elsewhere with `WEAVER_OVERLAY_BASE_URL` and `WEAVER_OVERLAY_MODEL`; any
-  OpenAI-compatible endpoint with vision works.
-- `--canned-reply examples/wifi-mint.oui` replays a reply file instead of
-  calling the model, so no key is needed.
-- `weaver-overlay prompt` prints the system prompt.
-- `weaver-overlay render --screenshot shot.png --reply r.oui --out frames/`
-  plays a reply over a screenshot without a display.
+Other subcommands:
 
-Inter has to be installed (`Inter-{Regular,Medium,SemiBold}.ttf`, for example
-in `~/.local/share/fonts`). The overlay won't start without it rather than draw
-OpenUI in another font.
+| Command | What it does |
+|---|---|
+| `daemon [--backend x11\|wayland] [--hotkey Super+a] [--capture-cmd CMD] [--canned-reply FILE]` | Run the overlay |
+| `ask [QUESTION]` | Ask the running daemon. With no question it opens the prompt |
+| `dismiss`, `quit` | Hide the card, or stop the daemon |
+| `check` | Check that the backend can draw, take input and capture |
+| `prompt` | Print the system prompt |
+| `render --screenshot shot.png --reply r.oui --out frames/` | Play a reply over a screenshot without a display |
+
+`--canned-reply examples/weather.oui` replays a reply file instead of calling
+a model, so you can try it without a key.
+
+## Configuration
+
+Everything is set with environment variables. Any OpenAI-compatible
+`/chat/completions` endpoint works (OpenAI, Groq, OpenRouter, Nebius, a local
+llama.cpp or vLLM server, and so on).
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `WEAVER_OVERLAY_BASE_URL` | `https://api.studio.nebius.com/v1` | Base URL of the OpenAI-compatible API |
+| `WEAVER_OVERLAY_MODEL` | `Qwen/Qwen2.5-VL-72B-Instruct` | Model name |
+| `WEAVER_OVERLAY_KEY_VAR` | `NEBIUS_API_KEY` | **Name** of the variable that holds the key. This keeps the key itself out of config files and process lists |
+
+Example for OpenAI:
+
+```sh
+export OPENAI_API_KEY=...
+export WEAVER_OVERLAY_BASE_URL=https://api.openai.com/v1
+export WEAVER_OVERLAY_MODEL=gpt-4o
+export WEAVER_OVERLAY_KEY_VAR=OPENAI_API_KEY
+```
+
+## Safety
+
+- **One permission card per action.** Before the agent runs a command, writes a
+  file, types, clicks or opens a URL, a card shows exactly what it will do.
+  Your choices are *Allow once*, *Allow for this task* or *Deny*. Enter allows
+  once.
+- **Esc or Deny stops it.** Escape denies the pending action and stops a
+  running task.
+- **15-step cap.** A task can take at most 15 actions, then it stops and says so.
+- **`write_file` is limited to `$HOME` and `/tmp`.** Paths are expanded and
+  checked first. `..` escapes, relative paths and anything outside those two
+  roots are refused.
+- **The screen is sent only when needed.** A screenshot goes with a question
+  only when the question is about the screen, or after an allowed desktop
+  action so the model can see what happened. `look_at_screen` is read-only.
+- The overlay hides itself before it types or clicks, so input goes to your
+  focused window and never back into the overlay.
+- The API key is read from an environment variable and never written anywhere.
 
 ## Where it runs
 
@@ -51,82 +115,46 @@ OpenUI in another font.
 | Hyprland | expected to work, untested | wlr-layer-shell + wlr-screencopy |
 | niri | expected to work, untested | wlr-layer-shell + wlr-screencopy |
 | KDE Plasma (Wayland) | expected to work with `--capture-cmd`, untested | has layer-shell but no wlr-screencopy |
-| GNOME (Wayland) | ❌ **unsupported** | Mutter has no wlr-layer-shell; the daemon exits with an error saying so. Use an X11 session. |
+| GNOME (Wayland) | ❌ unsupported | Mutter has no wlr-layer-shell; the daemon exits with an error. Use an X11 session. |
 
-Wayland has no global hotkeys, so bind `weaver-overlay ask` in your compositor.
+Wayland has no global hotkeys, so bind `weaver-overlay ask` in your compositor:
 
-**sway** (`~/.config/sway/config`)
 ```
+# sway (~/.config/sway/config)
 bindsym $mod+a exec weaver-overlay ask
-```
-
-**Hyprland** (`~/.config/hypr/hyprland.conf`)
-```
+# Hyprland (~/.config/hypr/hyprland.conf)
 bind = SUPER, A, exec, weaver-overlay ask
-```
-
-**niri** (`~/.config/niri/config.kdl`, inside `binds { }`)
-```
+# niri (~/.config/niri/config.kdl, inside binds { })
 Mod+A { spawn "weaver-overlay" "ask"; }
 ```
 
-**KDE Plasma**: System Settings → Shortcuts → Add Command → `weaver-overlay ask`.
-Start the daemon with Spectacle doing the capture:
-```sh
-weaver-overlay daemon --capture-cmd 'spectacle -b -n -f -o {out}'
-```
+On KDE Plasma, add a command shortcut for `weaver-overlay ask` and start the
+daemon with `weaver-overlay daemon --capture-cmd 'spectacle -b -n -f -o {out}'`.
 
 ## What the card can draw
 
-The card is an [openui-native](../openui-native/README.md) `Surface`: OpenUI's
-components in OpenUI's dark tokens. Replies are parsed and evaluated by
-openui-lang, so `$state`, expressions and forms work as in OpenUI.
+Everything openui-native draws: cards, text, callouts, steps, buttons, forms,
+tables, charts, tabs and more. Replies are evaluated by openui-lang, so
+`$state`, expressions and forms work as they do in OpenUI. `Highlight`, `Arrow`
+and `Step` anchors are drawn on the screen itself, pointing at what the answer
+talks about. Unknown components show a visible `unsupported: <Name>` note.
 
-PC control uses OpenUI `Mutation` tools. A button's `@Run(ref)` (or a task
-step named `next`) asks permission first: Allow once, Allow for this task, or
-Deny. Enter allows once; Escape denies. The overlay hides before it types or
-clicks so input goes to the focused window, never itself. Tools:
-
-- `paste_text {text, terminal?}` — clipboard + Ctrl+V (Ctrl+Shift+V in a terminal)
-- `press_keys {keys}` — a chord like `ctrl+s`
-- `click {x, y, button?, double?}` — screenshot pixels
-- `scroll {x, y, dy}`
-- `open_url {url}` — http(s) via `xdg-open`
-
-There is no shell tool. On Wayland, actions need `wtype`/`ydotool`/`wl-copy`
-on PATH; otherwise the card shows an error.
-
-| Component | Drawn |
-|---|---|
-| everything openui-native draws (cards, text, callouts, steps, buttons, forms, tables, charts, tabs, …; see its coverage table) | ✅ in the card |
-| Highlight, Arrow, Step | ✅ on the screen, not in the card |
-| anything else | an `unsupported: <Name>` note in the card |
-
-- Buttons run their action plan in the runtime. `@ToAssistant("…")` (or no
-  action: the label is sent, as in OpenUI) becomes the next user turn, with a
-  fresh screenshot. `@Run` of a PC `Mutation` shows the permission card, then
-  runs the action if you allow it. A plan that ends in any other event
-  (`@OpenUrl`, …) shows an error; `@Set` and other state changes just update
-  the card.
-
-## How a reply streams
-
-Model tokens arrive on their own thread and are queued, not parsed. Once per
-frame `UiSource` feeds what arrived to one `openui_lang` `StreamParser`, which
-re-parses only the statements still being written, and the card is updated
-with the result (user input and running springs survive). When the model
-finishes, `UiSource::finish` parses strictly: a cut-off reply or a parse issue
-other than an unknown component is an error card.
-
-The card's raster is cached by openui-native and re-rendered only when it
-changed; each frame only the screen area that changed is cleared and redrawn,
-and only that damage is sent to X11 or Wayland.
+The agent calls tools through OpenUI `Mutation`s: `run_command`, `write_file`,
+`paste_text`, `press_keys`, `click`, `scroll`, `open_url` and `look_at_screen`.
 
 ## Develop
 
 ```sh
-cargo test -p weaver-overlay
-cargo clippy --workspace --all-targets -- -D warnings
-crates/weaver-overlay/scripts/live-x11.sh      # on a real X11 session
-crates/weaver-overlay/scripts/live-sway.sh     # nested sway on X11
+cargo test
+cargo clippy --all-targets -- -D warnings
+scripts/live-x11.sh      # on a real X11 session
+scripts/live-sway.sh     # nested sway on X11
 ```
+
+The renderer crates are pinned by git revision in `Cargo.toml`. Design notes
+are in [NOTES.md](NOTES.md).
+
+## License
+
+Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or
+[MIT license](LICENSE-MIT) at your option.

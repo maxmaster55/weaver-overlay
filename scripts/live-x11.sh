@@ -2,9 +2,9 @@
 # Live X11 test: run the daemon detached on the desktop with a canned reply,
 # ask, snapshot each stage, dismiss, and always kill the daemon at the end.
 set -euo pipefail
-cd "$(dirname "$0")/../../.."
+cd "$(dirname "$0")/.."
 BIN=$PWD/target/release/weaver-overlay
-REPLY=$PWD/crates/weaver-overlay/examples/wifi-mint.oui
+REPLY=$PWD/examples/wifi-mint.oui
 OUT=${OUT:-$PWD/shots}
 SOCK=$PWD/ov.sock
 LOG=$PWD/overlay.log
