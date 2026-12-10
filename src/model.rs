@@ -86,12 +86,11 @@ pub fn request_body(
     height: u32,
 ) -> Result<Value, String> {
     let mut messages = vec![json!({"role": "system", "content": system_prompt(width, height)})];
-    let last_user = turns.iter().rposition(|t| matches!(t, Turn::User { .. }));
-    for (i, turn) in turns.iter().enumerate() {
+    for turn in turns {
         match turn {
-            // Only the newest screenshot is sent: older ones cost tokens and
-            // describe a screen that no longer exists.
-            Turn::User { text, shot } if Some(i) == last_user => {
+            // Only the newest turn has a screenshot: older ones cost tokens
+            // and describe a screen that no longer exists.
+            Turn::User { text, shot: Some(shot) } => {
                 let png = shot
                     .encode_png()
                     .map_err(|e| format!("encoding the screenshot failed: {e}"))?;
@@ -215,12 +214,12 @@ mod tests {
         let turns = vec![
             Turn::User {
                 text: "a".into(),
-                shot: shot.clone(),
+                shot: None,
             },
-            Turn::Assistant { text: "{}".into() },
+            Turn::Assistant { text: "root = TextContent(\"hi\")".into() },
             Turn::User {
                 text: "b".into(),
-                shot,
+                shot: Some(shot),
             },
         ];
         let cfg = ModelConfig {

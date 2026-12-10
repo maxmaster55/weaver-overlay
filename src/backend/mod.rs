@@ -97,6 +97,11 @@ pub fn open(
     }
 }
 
+/// After hiding, how long to let the compositor repaint before the screen is
+/// read. A guess at one or two frames; waiting for a frame callback needs a
+/// mapped surface, and the overlay's is gone by then.
+pub const REPAINT_WAIT: std::time::Duration = std::time::Duration::from_millis(60);
+
 /// Run `cmd` (with `{out}` replaced by a temp PNG path) and read the PNG it
 /// wrote: the capture path for compositors without wlr-screencopy.
 pub fn capture_with(cmd: &str) -> Result<Pixmap, String> {
@@ -105,9 +110,23 @@ pub fn capture_with(cmd: &str) -> Result<Pixmap, String> {
             "--capture-cmd `{cmd}` must contain {{out}}, the PNG path to write"
         ));
     }
-    let out =
-        std::env::temp_dir().join(format!("weaver-overlay-capture-{}.png", std::process::id()));
-    let _ = std::fs::remove_file(&out);
+    // The user's runtime dir is private; elsewhere the file must be new, so
+    // a link another user planted at the name fails instead of being written through.
+    let dir = std::env::var_os("XDG_RUNTIME_DIR").map_or_else(std::env::temp_dir, std::path::PathBuf::from);
+    let out = dir.join(format!("weaver-overlay-capture-{}.png", std::process::id()));
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&out)
+        .map_err(|e| format!("capture file {}: {e}", out.display()))?;
+    let shot = run_capture(cmd, &out);
+    if let Err(e) = std::fs::remove_file(&out) {
+        eprintln!("weaver-overlay: removing {}: {e}", out.display());
+    }
+    shot
+}
+
+fn run_capture(cmd: &str, out: &std::path::Path) -> Result<Pixmap, String> {
     let full = cmd.replace("{out}", &out.display().to_string());
     let status = std::process::Command::new("sh")
         .arg("-c")
@@ -117,10 +136,7 @@ pub fn capture_with(cmd: &str) -> Result<Pixmap, String> {
     if !status.success() {
         return Err(format!("capture command `{full}` failed: {status}"));
     }
-    let shot = Pixmap::load_png(&out)
-        .map_err(|e| format!("capture command `{full}` wrote no readable PNG: {e}"))?;
-    let _ = std::fs::remove_file(&out);
-    Ok(shot)
+    Pixmap::load_png(out).map_err(|e| format!("capture command `{full}` wrote no readable PNG: {e}"))
 }
 
 /// Premultiplied RGBA (tiny-skia) to premultiplied BGRA (X11 ARGB32 and
@@ -139,35 +155,26 @@ pub fn rgba_to_bgra(src: &[u8], dst: &mut [u8]) {
     }
 }
 
+/// Which way up a screen image's rows come.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Rows {
+    TopDown,
+    BottomUp,
+}
+
 /// An opaque BGRX/BGRA screen image to an RGBA pixmap.
-pub fn bgrx_to_pixmap(
-    src: &[u8],
-    width: u32,
-    height: u32,
-    stride: usize,
-) -> Result<Pixmap, String> {
-    to_pixmap(src, width, height, stride, [2, 1, 0])
+pub fn bgrx_to_pixmap(src: &[u8], width: u32, height: u32, stride: usize, rows: Rows) -> Result<Pixmap, String> {
+    to_pixmap(src, width, height, stride, [2, 1, 0], rows)
 }
 
 /// Like [`bgrx_to_pixmap`] for R,G,B,X byte order (wl_shm XBGR8888).
-pub fn rgbx_to_pixmap(
-    src: &[u8],
-    width: u32,
-    height: u32,
-    stride: usize,
-) -> Result<Pixmap, String> {
-    to_pixmap(src, width, height, stride, [0, 1, 2])
+pub fn rgbx_to_pixmap(src: &[u8], width: u32, height: u32, stride: usize, rows: Rows) -> Result<Pixmap, String> {
+    to_pixmap(src, width, height, stride, [0, 1, 2], rows)
 }
 
 /// Copy opaque 32-bit rows into a pixmap; `order[i]` is the source byte of
-/// channel i (R, G, B).
-fn to_pixmap(
-    src: &[u8],
-    width: u32,
-    height: u32,
-    stride: usize,
-    order: [usize; 3],
-) -> Result<Pixmap, String> {
+/// channel i (R, G, B). Bottom-up rows are flipped in the same pass.
+fn to_pixmap(src: &[u8], width: u32, height: u32, stride: usize, order: [usize; 3], rows: Rows) -> Result<Pixmap, String> {
     let mut px = Pixmap::new(width, height).ok_or("the screen has zero size")?;
     let row = width as usize * 4;
     if src.len() < stride * (height as usize - 1) + row {
@@ -180,7 +187,11 @@ fn to_pixmap(
     }
     let dst = px.data_mut();
     for y in 0..height as usize {
-        let s = &src[y * stride..y * stride + row];
+        let from = match rows {
+            Rows::TopDown => y,
+            Rows::BottomUp => height as usize - 1 - y,
+        };
+        let s = &src[from * stride..from * stride + row];
         let d = &mut dst[y * row..(y + 1) * row];
         for (s, d) in s
             .as_chunks::<4>()
@@ -212,10 +223,16 @@ mod tests {
 
     #[test]
     fn both_byte_orders_become_rgba() {
-        let bgrx = bgrx_to_pixmap(&[30, 20, 10, 0], 1, 1, 4).unwrap();
-        let rgbx = rgbx_to_pixmap(&[10, 20, 30, 0], 1, 1, 4).unwrap();
+        let bgrx = bgrx_to_pixmap(&[30, 20, 10, 0], 1, 1, 4, Rows::TopDown).unwrap();
+        let rgbx = rgbx_to_pixmap(&[10, 20, 30, 0], 1, 1, 4, Rows::TopDown).unwrap();
         assert_eq!(bgrx.data(), &[10, 20, 30, 255]);
         assert_eq!(rgbx.data(), bgrx.data());
+    }
+
+    #[test]
+    fn bottom_up_rows_are_flipped() {
+        let px = rgbx_to_pixmap(&[1, 2, 3, 0, 4, 5, 6, 0], 1, 2, 4, Rows::BottomUp).unwrap();
+        assert_eq!(px.data(), &[4, 5, 6, 255, 1, 2, 3, 255]);
     }
 
     #[test]
@@ -235,9 +252,9 @@ mod tests {
         rgba_to_bgra(&[1, 2, 3, 4], &mut out);
         assert_eq!(out, [3, 2, 1, 4]);
         // 2x1 image at stride 12 (one padding pixel per row).
-        let px = bgrx_to_pixmap(&[10, 20, 30, 0, 11, 21, 31, 0, 9, 9, 9, 9], 2, 1, 12).unwrap();
+        let px = bgrx_to_pixmap(&[10, 20, 30, 0, 11, 21, 31, 0, 9, 9, 9, 9], 2, 1, 12, Rows::TopDown).unwrap();
         assert_eq!(&px.data()[..8], &[30, 20, 10, 255, 31, 21, 11, 255]);
-        assert!(bgrx_to_pixmap(&[0; 4], 2, 1, 8).is_err());
+        assert!(bgrx_to_pixmap(&[0; 4], 2, 1, 8, Rows::TopDown).is_err());
     }
 
     #[test]

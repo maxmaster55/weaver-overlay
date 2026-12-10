@@ -136,7 +136,9 @@ pub struct Daemon {
 
 impl Drop for Daemon {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.socket);
+        if let Err(e) = std::fs::remove_file(&self.socket) {
+            eprintln!("weaver-overlay: removing {}: {e}", self.socket.display());
+        }
     }
 }
 
@@ -149,7 +151,12 @@ impl Daemon {
             ));
         }
         // A socket file nobody answers on is left over from a crash.
-        let _ = std::fs::remove_file(&opts.socket);
+        match std::fs::remove_file(&opts.socket) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                return Err(format!("cannot remove the stale socket {}: {e}", opts.socket.display()))
+            }
+            _ => {}
+        }
         let listener = UnixListener::bind(&opts.socket)
             .map_err(|e| format!("cannot listen on {}: {e}", opts.socket.display()))?;
         listener.set_nonblocking(true).map_err(|e| e.to_string())?;
@@ -260,7 +267,9 @@ impl Daemon {
                 }
                 Err(e) => format!("error: {e}"),
             };
-            let _ = writeln!(&stream, "{answer}");
+            if let Err(e) = writeln!(&stream, "{answer}") {
+                eprintln!("weaver-overlay: answering a client: {e}");
+            }
         }
     }
 

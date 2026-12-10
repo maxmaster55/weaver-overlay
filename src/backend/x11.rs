@@ -18,7 +18,7 @@ use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
 use x11rb::CURRENT_TIME;
 
-use super::{bgrx_to_pixmap, clamp_damage, rgba_to_bgra, Backend, Input, Trigger};
+use super::{bgrx_to_pixmap, clamp_damage, rgba_to_bgra, Backend, Input, Rows, Trigger};
 use crate::anchors::Rect;
 use crate::machine::{Key, Keyboard};
 
@@ -454,7 +454,7 @@ impl Backend for X11 {
         // The X server has unmapped the window, but the compositor repaints
         // the screen on its next frame; wait for it before anything reads
         // the screen.
-        std::thread::sleep(Duration::from_millis(60));
+        std::thread::sleep(super::REPAINT_WAIT);
         Ok(())
     }
 
@@ -528,6 +528,7 @@ impl Backend for X11 {
             self.width,
             self.height,
             self.width as usize * 4,
+            Rows::TopDown,
         )
     }
 }

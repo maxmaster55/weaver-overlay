@@ -134,7 +134,7 @@ fn parse(el: &Element, id: &str) -> Result<Option<Anchor>, String> {
         STEP => AnchorShape::Step {
             n: n("n")?.max(0.0) as u32,
             at: Point { x: n("x")?, y: n("y")? },
-            text: text(el, "text").unwrap_or_default(),
+            text: text(el, "text").ok_or_else(|| format!("{STEP} `{id}`: `text` is required"))?,
         },
         _ => return Ok(None),
     };

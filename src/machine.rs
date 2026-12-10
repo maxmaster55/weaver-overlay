@@ -14,7 +14,8 @@ pub type Shot = Arc<Pixmap>;
 #[derive(Clone, Debug)]
 pub enum Turn {
     /// What the user asked, with the screen as it was when they asked.
-    User { text: String, shot: Shot },
+    /// Only the newest turn keeps its shot; it is the only one sent.
+    User { text: String, shot: Option<Shot> },
     /// The model's whole reply (a UI document).
     Assistant { text: String },
 }
@@ -174,7 +175,12 @@ fn restart(question: Option<String>, was_asking: bool) -> (State, Vec<Effect>) {
 }
 
 fn ask(mut turns: Vec<Turn>, text: String, shot: Shot) -> (State, Vec<Effect>) {
-    turns.push(Turn::User { text, shot });
+    for turn in &mut turns {
+        if let Turn::User { shot, .. } = turn {
+            *shot = None;
+        }
+    }
+    turns.push(Turn::User { text, shot: Some(shot) });
     let effects = vec![
         Effect::ShowOverlay(Keyboard::OnDemand),
         Effect::Ask {
@@ -391,14 +397,14 @@ mod tests {
             vec![
                 trigger(Some("q")),
                 Event::Captured(shot()),
-                Event::Token("{\"a\"".into()),
-                Event::Token(":1}".into()),
+                Event::Token("root = Text".into()),
+                Event::Token("Content(\"a\")".into()),
             ],
         );
-        assert_eq!(s.reply(), Some("{\"a\":1}"));
+        assert_eq!(s.reply(), Some("root = TextContent(\"a\")"));
         let (s, _) = reduce(s, Event::Done);
         assert!(matches!(&s, State::Showing { turns } if turns.len() == 2));
-        assert_eq!(s.reply(), Some("{\"a\":1}"));
+        assert_eq!(s.reply(), Some("root = TextContent(\"a\")"));
     }
 
     #[test]
