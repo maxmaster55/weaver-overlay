@@ -57,4 +57,28 @@ mod tests {
         src.push("root = Card([CardHeader(\"Hi");
         assert!(src.finish().is_err());
     }
+
+    #[test]
+    fn example_replies_stream_and_draw() {
+        for path in ["examples/wifi-mint.oui", "examples/sway-terminal.oui"] {
+            let text = std::fs::read_to_string(
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(path),
+            )
+            .unwrap();
+            let mut src = UiSource::default();
+            // Every prefix the view would see has to draw, not just the end.
+            for chunk in text.as_bytes().chunks(3) {
+                if let Some(tree) = src.push(std::str::from_utf8(chunk).unwrap()) {
+                    if let (_, Some(panel)) = crate::anchors::split(&tree, false).unwrap() {
+                        crate::panel::Panel::layout(&panel, crate::view::CARD_W).unwrap();
+                    }
+                }
+            }
+            let root = src.finish().unwrap();
+            let (anchors, panel) = crate::anchors::split(&root, true).unwrap();
+            assert!(anchors.len() >= 3, "{path}");
+            let panel = crate::panel::Panel::layout(&panel.unwrap(), crate::view::CARD_W).unwrap();
+            assert!(!panel.svg(panel.height()).contains("unsupported"), "{path}");
+        }
+    }
 }

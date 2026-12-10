@@ -24,7 +24,12 @@ pub fn is_element(v: &Value) -> bool {
 
 impl Element {
     pub fn new(type_name: &str, id: &str) -> Self {
-        Element { id: id.into(), type_name: type_name.into(), props: Map::new(), partial: false }
+        Element {
+            id: id.into(),
+            type_name: type_name.into(),
+            props: Map::new(),
+            partial: false,
+        }
     }
 
     pub fn prop(mut self, key: &str, value: impl Into<Value>) -> Self {
@@ -39,9 +44,13 @@ impl Element {
     }
 
     pub fn from_value(v: &Value, path: &str) -> Result<Element, String> {
-        let o = v.as_object().ok_or_else(|| format!("{path}: expected an OpenUI element, got {v}"))?;
+        let o = v
+            .as_object()
+            .ok_or_else(|| format!("{path}: expected an OpenUI element, got {v}"))?;
         if !is_element(v) {
-            return Err(format!("{path}: not an OpenUI element (`type` must be \"element\")"));
+            return Err(format!(
+                "{path}: not an OpenUI element (`type` must be \"element\")"
+            ));
         }
         let type_name = o
             .get("typeName")
@@ -56,10 +65,19 @@ impl Element {
         let props = match o.get("props") {
             None => Map::new(),
             Some(Value::Object(m)) => m.clone(),
-            Some(other) => return Err(format!("{path} ({type_name}): `props` must be an object, got {other}")),
+            Some(other) => {
+                return Err(format!(
+                    "{path} ({type_name}): `props` must be an object, got {other}"
+                ))
+            }
         };
         let partial = o.get("partial").and_then(Value::as_bool).unwrap_or(false);
-        Ok(Element { id, type_name, props, partial })
+        Ok(Element {
+            id,
+            type_name,
+            props,
+            partial,
+        })
     }
 
     pub fn to_value(&self) -> Value {
@@ -86,9 +104,16 @@ impl Element {
         let at = |i: usize| format!("{}.{key}.{i}", self.id);
         match self.props.get(key) {
             None | Some(Value::Null) => Ok(Vec::new()),
-            Some(Value::Array(items)) => items.iter().enumerate().map(|(i, v)| Element::from_value(v, &at(i))).collect(),
+            Some(Value::Array(items)) => items
+                .iter()
+                .enumerate()
+                .map(|(i, v)| Element::from_value(v, &at(i)))
+                .collect(),
             Some(v) if is_element(v) => Ok(vec![Element::from_value(v, &at(0))?]),
-            Some(other) => Err(format!("{} ({}): `{key}` must hold elements, got {other}", self.id, self.type_name)),
+            Some(other) => Err(format!(
+                "{} ({}): `{key}` must hold elements, got {other}",
+                self.id, self.type_name
+            )),
         }
     }
 }
@@ -103,7 +128,10 @@ mod tests {
         let v = json!({"type": "element", "typeName": "Card", "statementId": "root", "partial": true,
             "props": {"children": [{"type": "element", "typeName": "TextContent", "props": {"text": "hi"}}]}});
         let card = Element::from_value(&v, "root").unwrap();
-        assert_eq!((card.id.as_str(), card.type_name.as_str(), card.partial), ("root", "Card", true));
+        assert_eq!(
+            (card.id.as_str(), card.type_name.as_str(), card.partial),
+            ("root", "Card", true)
+        );
         let kids = card.elements("children").unwrap();
         assert_eq!(kids[0].id, "root.children.0");
         assert_eq!(kids[0].str("text"), Some("hi"));
@@ -112,8 +140,12 @@ mod tests {
 
     #[test]
     fn malformed_elements_fail_loudly() {
-        assert!(Element::from_value(&json!({"typeName": "Card"}), "r").unwrap_err().contains("not an OpenUI element"));
-        assert!(Element::from_value(&json!({"type": "element"}), "r").unwrap_err().contains("typeName"));
+        assert!(Element::from_value(&json!({"typeName": "Card"}), "r")
+            .unwrap_err()
+            .contains("not an OpenUI element"));
+        assert!(Element::from_value(&json!({"type": "element"}), "r")
+            .unwrap_err()
+            .contains("typeName"));
         let card = Element::new("Card", "c").prop("children", json!([1]));
         assert!(card.elements("children").is_err());
     }

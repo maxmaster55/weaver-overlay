@@ -17,7 +17,10 @@ pub mod x11;
 pub enum Input {
     Key(Key),
     /// Primary button on the overlay, in screen pixels.
-    Press { x: f64, y: f64 },
+    Press {
+        x: f64,
+        y: f64,
+    },
     /// The backend's own global hotkey (X11 only).
     Hotkey,
 }
@@ -83,7 +86,11 @@ impl Kind {
 /// Start the chosen backend; errors say what is missing. With
 /// `external_capture` the daemon captures through a command instead, so a
 /// compositor without wlr-screencopy is acceptable.
-pub fn open(kind: Kind, hotkey: Option<&str>, external_capture: bool) -> Result<Box<dyn Backend>, String> {
+pub fn open(
+    kind: Kind,
+    hotkey: Option<&str>,
+    external_capture: bool,
+) -> Result<Box<dyn Backend>, String> {
     match kind {
         Kind::X11 => Ok(Box::new(x11::X11::open(hotkey)?)),
         Kind::Wayland => Ok(Box::new(wayland::Wayland::open(external_capture)?)),
@@ -94,9 +101,12 @@ pub fn open(kind: Kind, hotkey: Option<&str>, external_capture: bool) -> Result<
 /// wrote: the capture path for compositors without wlr-screencopy.
 pub fn capture_with(cmd: &str) -> Result<Pixmap, String> {
     if !cmd.contains("{out}") {
-        return Err(format!("--capture-cmd `{cmd}` must contain {{out}}, the PNG path to write"));
+        return Err(format!(
+            "--capture-cmd `{cmd}` must contain {{out}}, the PNG path to write"
+        ));
     }
-    let out = std::env::temp_dir().join(format!("weaver-overlay-capture-{}.png", std::process::id()));
+    let out =
+        std::env::temp_dir().join(format!("weaver-overlay-capture-{}.png", std::process::id()));
     let _ = std::fs::remove_file(&out);
     let full = cmd.replace("{out}", &out.display().to_string());
     let status = std::process::Command::new("sh")
@@ -107,7 +117,8 @@ pub fn capture_with(cmd: &str) -> Result<Pixmap, String> {
     if !status.success() {
         return Err(format!("capture command `{full}` failed: {status}"));
     }
-    let shot = Pixmap::load_png(&out).map_err(|e| format!("capture command `{full}` wrote no readable PNG: {e}"))?;
+    let shot = Pixmap::load_png(&out)
+        .map_err(|e| format!("capture command `{full}` wrote no readable PNG: {e}"))?;
     let _ = std::fs::remove_file(&out);
     Ok(shot)
 }
@@ -115,7 +126,12 @@ pub fn capture_with(cmd: &str) -> Result<Pixmap, String> {
 /// Premultiplied RGBA (tiny-skia) to premultiplied BGRA (X11 ARGB32 and
 /// Wayland ARGB8888 are both BGRA in memory on little-endian machines).
 pub fn rgba_to_bgra(src: &[u8], dst: &mut [u8]) {
-    for (s, d) in src.as_chunks::<4>().0.iter().zip(dst.as_chunks_mut::<4>().0.iter_mut()) {
+    for (s, d) in src
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(dst.as_chunks_mut::<4>().0.iter_mut())
+    {
         d[0] = s[2];
         d[1] = s[1];
         d[2] = s[0];
@@ -124,28 +140,54 @@ pub fn rgba_to_bgra(src: &[u8], dst: &mut [u8]) {
 }
 
 /// An opaque BGRX/BGRA screen image to an RGBA pixmap.
-pub fn bgrx_to_pixmap(src: &[u8], width: u32, height: u32, stride: usize) -> Result<Pixmap, String> {
+pub fn bgrx_to_pixmap(
+    src: &[u8],
+    width: u32,
+    height: u32,
+    stride: usize,
+) -> Result<Pixmap, String> {
     to_pixmap(src, width, height, stride, [2, 1, 0])
 }
 
 /// Like [`bgrx_to_pixmap`] for R,G,B,X byte order (wl_shm XBGR8888).
-pub fn rgbx_to_pixmap(src: &[u8], width: u32, height: u32, stride: usize) -> Result<Pixmap, String> {
+pub fn rgbx_to_pixmap(
+    src: &[u8],
+    width: u32,
+    height: u32,
+    stride: usize,
+) -> Result<Pixmap, String> {
     to_pixmap(src, width, height, stride, [0, 1, 2])
 }
 
 /// Copy opaque 32-bit rows into a pixmap; `order[i]` is the source byte of
 /// channel i (R, G, B).
-fn to_pixmap(src: &[u8], width: u32, height: u32, stride: usize, order: [usize; 3]) -> Result<Pixmap, String> {
+fn to_pixmap(
+    src: &[u8],
+    width: u32,
+    height: u32,
+    stride: usize,
+    order: [usize; 3],
+) -> Result<Pixmap, String> {
     let mut px = Pixmap::new(width, height).ok_or("the screen has zero size")?;
     let row = width as usize * 4;
     if src.len() < stride * (height as usize - 1) + row {
-        return Err(format!("screen image is {} bytes, expected {}x{} at stride {stride}", src.len(), width, height));
+        return Err(format!(
+            "screen image is {} bytes, expected {}x{} at stride {stride}",
+            src.len(),
+            width,
+            height
+        ));
     }
     let dst = px.data_mut();
     for y in 0..height as usize {
         let s = &src[y * stride..y * stride + row];
         let d = &mut dst[y * row..(y + 1) * row];
-        for (s, d) in s.as_chunks::<4>().0.iter().zip(d.as_chunks_mut::<4>().0.iter_mut()) {
+        for (s, d) in s
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(d.as_chunks_mut::<4>().0.iter_mut())
+        {
             d[0] = s[order[0]];
             d[1] = s[order[1]];
             d[2] = s[order[2]];
@@ -178,7 +220,10 @@ mod tests {
 
     #[test]
     fn detect_prefers_wayland_and_fails_without_display() {
-        assert_eq!(Kind::detect(Some("wayland-1"), Some(":0")), Ok(Kind::Wayland));
+        assert_eq!(
+            Kind::detect(Some("wayland-1"), Some(":0")),
+            Ok(Kind::Wayland)
+        );
         assert_eq!(Kind::detect(None, Some(":0")), Ok(Kind::X11));
         assert_eq!(Kind::detect(Some(""), Some(":0")), Ok(Kind::X11));
         assert!(Kind::detect(None, None).unwrap_err().contains("no display"));
@@ -197,8 +242,25 @@ mod tests {
 
     #[test]
     fn damage_is_clamped() {
-        let r = Rect { x: -10.0, y: 5.5, w: 50.0, h: 2000.0 };
+        let r = Rect {
+            x: -10.0,
+            y: 5.5,
+            w: 50.0,
+            h: 2000.0,
+        };
         assert_eq!(clamp_damage(r, 100, 100), Some((0, 5, 40, 95)));
-        assert_eq!(clamp_damage(Rect { x: 200.0, y: 0.0, w: 5.0, h: 5.0 }, 100, 100), None);
+        assert_eq!(
+            clamp_damage(
+                Rect {
+                    x: 200.0,
+                    y: 0.0,
+                    w: 5.0,
+                    h: 5.0
+                },
+                100,
+                100
+            ),
+            None
+        );
     }
 }

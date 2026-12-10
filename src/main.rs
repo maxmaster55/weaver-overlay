@@ -107,10 +107,20 @@ fn backend_kind(explicit: Option<Kind>) -> Result<Kind, String> {
 
 fn run(cli: Cli) -> Result<(), String> {
     match cli.cmd {
-        Cmd::Daemon { backend, hotkey, capture_cmd, canned_reply, canned_rate, socket } => {
+        Cmd::Daemon {
+            backend,
+            hotkey,
+            capture_cmd,
+            canned_reply,
+            canned_rate,
+            socket,
+        } => {
             let kind = backend_kind(backend)?;
             let replies = match canned_reply {
-                Some(path) => Replies::Canned { path, chars_per_sec: canned_rate },
+                Some(path) => Replies::Canned {
+                    path,
+                    chars_per_sec: canned_rate,
+                },
                 None => Replies::Model(ModelConfig::from_env()?),
             };
             let opts = DaemonOptions {
@@ -129,9 +139,17 @@ fn run(cli: Cli) -> Result<(), String> {
             let req = Request::Ask(Some(q).filter(|q| !q.trim().is_empty()));
             daemon::send(&daemon::socket_path(socket.as_deref())?, &req)
         }
-        Cmd::Dismiss { socket } => daemon::send(&daemon::socket_path(socket.as_deref())?, &Request::Dismiss),
-        Cmd::Quit { socket } => daemon::send(&daemon::socket_path(socket.as_deref())?, &Request::Quit),
-        Cmd::Snap { out, backend, capture_cmd } => daemon::snap(backend_kind(backend)?, capture_cmd.as_deref(), &out),
+        Cmd::Dismiss { socket } => {
+            daemon::send(&daemon::socket_path(socket.as_deref())?, &Request::Dismiss)
+        }
+        Cmd::Quit { socket } => {
+            daemon::send(&daemon::socket_path(socket.as_deref())?, &Request::Quit)
+        }
+        Cmd::Snap {
+            out,
+            backend,
+            capture_cmd,
+        } => daemon::snap(backend_kind(backend)?, capture_cmd.as_deref(), &out),
         Cmd::Check { backend } => {
             println!("{}", daemon::check(backend_kind(backend)?)?);
             Ok(())
@@ -140,8 +158,24 @@ fn run(cli: Cli) -> Result<(), String> {
             println!("{}", weaver_overlay::model::system_prompt(width, height));
             Ok(())
         }
-        Cmd::Render { screenshot, reply, out, fps, chars_per_frame, question, hold } => {
-            let opts = RenderOptions { screenshot, reply, out: out.clone(), fps, chars_per_frame, question, hold };
+        Cmd::Render {
+            screenshot,
+            reply,
+            out,
+            fps,
+            chars_per_frame,
+            question,
+            hold,
+        } => {
+            let opts = RenderOptions {
+                screenshot,
+                reply,
+                out: out.clone(),
+                fps,
+                chars_per_frame,
+                question,
+                hold,
+            };
             let n = headless::render(&opts)?;
             println!("wrote {n} frames to {}", out.display());
             Ok(())

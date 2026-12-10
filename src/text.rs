@@ -49,20 +49,36 @@ fn load() -> Result<Fonts, String> {
     let mut db = fontdb::Database::new();
     db.load_system_fonts();
     let face = |w: Weight| -> Result<(Vec<u8>, u32), String> {
-        let q = fontdb::Query { families: &[fontdb::Family::Name(FAMILY)], weight: fontdb::Weight(w.css()), ..Default::default() };
+        let q = fontdb::Query {
+            families: &[fontdb::Family::Name(FAMILY)],
+            weight: fontdb::Weight(w.css()),
+            ..Default::default()
+        };
         let id = db.query(&q).ok_or_else(|| {
             format!("the {FAMILY} font is not installed; put Inter-{{Regular,Medium,SemiBold}}.ttf in ~/.local/share/fonts")
         })?;
-        let (data, index) = db.with_face_data(id, |d, i| (d.to_vec(), i)).ok_or("unreadable Inter font file")?;
+        let (data, index) = db
+            .with_face_data(id, |d, i| (d.to_vec(), i))
+            .ok_or("unreadable Inter font file")?;
         let got = db.face(id).map(|f| f.weight.0);
         if got != Some(w.css()) {
-            return Err(format!("{FAMILY} weight {} is missing (found {got:?}); install Inter-{w:?}.ttf", w.css()));
+            return Err(format!(
+                "{FAMILY} weight {} is missing (found {got:?}); install Inter-{w:?}.ttf",
+                w.css()
+            ));
         }
         Ok((data, index))
     };
-    let faces = [face(Weight::Regular)?, face(Weight::Medium)?, face(Weight::SemiBold)?];
+    let faces = [
+        face(Weight::Regular)?,
+        face(Weight::Medium)?,
+        face(Weight::SemiBold)?,
+    ];
     let db = Arc::new(db);
-    Ok(Fonts { resolver: usvg::FontdbResolver::new(move || db), faces })
+    Ok(Fonts {
+        resolver: usvg::FontdbResolver::new(move || db),
+        faces,
+    })
 }
 
 impl Fonts {
@@ -79,8 +95,14 @@ impl Fonts {
         let n = s.chars().count();
         // A glyph Inter lacks (emoji) is drawn from a fallback font; half an
         // em is close enough for wrapping it.
-        let advance: f64 =
-            s.chars().map(|c| map.map(c).and_then(|g| metrics.advance_width(g)).unwrap_or(px as f32 * 0.5) as f64).sum();
+        let advance: f64 = s
+            .chars()
+            .map(|c| {
+                map.map(c)
+                    .and_then(|g| metrics.advance_width(g))
+                    .unwrap_or(px as f32 * 0.5) as f64
+            })
+            .sum();
         advance + TRACKING_EM * px * n as f64
     }
 
@@ -91,7 +113,11 @@ impl Fonts {
         for para in s.split('\n') {
             let mut line = String::new();
             for word in para.split_whitespace() {
-                let candidate = if line.is_empty() { word.to_owned() } else { format!("{line} {word}") };
+                let candidate = if line.is_empty() {
+                    word.to_owned()
+                } else {
+                    format!("{line} {word}")
+                };
                 if self.width(&candidate, px, w) <= max {
                     line = candidate;
                     continue;
@@ -124,9 +150,16 @@ mod tests {
         let wide = f.width("WWW", 16.0, Weight::Regular);
         assert!(narrow > 0.0 && wide > 2.0 * narrow, "{narrow} {wide}");
         assert!(f.width("Bold", 16.0, Weight::SemiBold) > f.width("Bold", 16.0, Weight::Regular));
-        let lines = f.wrap("open the settings and pick a network\nthen join", 16.0, Weight::Regular, 120.0);
+        let lines = f.wrap(
+            "open the settings and pick a network\nthen join",
+            16.0,
+            Weight::Regular,
+            120.0,
+        );
         assert!(lines.len() >= 4, "{lines:?}");
         assert_eq!(lines.last().map(String::as_str), Some("then join"));
-        assert!(lines.iter().all(|l| f.width(l, 16.0, Weight::Regular) <= 120.0));
+        assert!(lines
+            .iter()
+            .all(|l| f.width(l, 16.0, Weight::Regular) <= 120.0));
     }
 }

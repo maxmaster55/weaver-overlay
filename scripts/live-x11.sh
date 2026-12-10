@@ -4,7 +4,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/../../.."
 BIN=$PWD/target/release/weaver-overlay
-REPLY=$PWD/crates/weaver-overlay/examples/wifi-mint.json
+REPLY=$PWD/crates/weaver-overlay/examples/wifi-mint.oui
 OUT=${OUT:-$PWD/shots}
 SOCK=$PWD/ov.sock
 LOG=$PWD/overlay.log

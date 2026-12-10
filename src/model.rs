@@ -37,7 +37,9 @@ impl ModelConfig {
             )
         })?;
         Ok(ModelConfig {
-            base_url: var("WEAVER_OVERLAY_BASE_URL", DEFAULT_BASE_URL).trim_end_matches('/').to_owned(),
+            base_url: var("WEAVER_OVERLAY_BASE_URL", DEFAULT_BASE_URL)
+                .trim_end_matches('/')
+                .to_owned(),
             model: var("WEAVER_OVERLAY_MODEL", DEFAULT_MODEL),
             key_var,
             key,
@@ -77,7 +79,12 @@ actions = Buttons([Button(\"Done, what next?\", @ToAssistant(\"I opened it, what
 }
 
 /// The chat request body for `turns`.
-pub fn request_body(config: &ModelConfig, turns: &[Turn], width: u32, height: u32) -> Result<Value, String> {
+pub fn request_body(
+    config: &ModelConfig,
+    turns: &[Turn],
+    width: u32,
+    height: u32,
+) -> Result<Value, String> {
     let mut messages = vec![json!({"role": "system", "content": system_prompt(width, height)})];
     let last_user = turns.iter().rposition(|t| matches!(t, Turn::User { .. }));
     for (i, turn) in turns.iter().enumerate() {
@@ -85,15 +92,22 @@ pub fn request_body(config: &ModelConfig, turns: &[Turn], width: u32, height: u3
             // Only the newest screenshot is sent: older ones cost tokens and
             // describe a screen that no longer exists.
             Turn::User { text, shot } if Some(i) == last_user => {
-                let png = shot.encode_png().map_err(|e| format!("encoding the screenshot failed: {e}"))?;
-                let url = format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(png));
+                let png = shot
+                    .encode_png()
+                    .map_err(|e| format!("encoding the screenshot failed: {e}"))?;
+                let url = format!(
+                    "data:image/png;base64,{}",
+                    base64::engine::general_purpose::STANDARD.encode(png)
+                );
                 messages.push(json!({"role": "user", "content": [
                     {"type": "text", "text": text},
                     {"type": "image_url", "image_url": {"url": url}},
                 ]}));
             }
             Turn::User { text, .. } => messages.push(json!({"role": "user", "content": text})),
-            Turn::Assistant { text } => messages.push(json!({"role": "assistant", "content": text})),
+            Turn::Assistant { text } => {
+                messages.push(json!({"role": "assistant", "content": text}))
+            }
         }
     }
     Ok(json!({"model": config.model, "stream": true, "temperature": 0.2, "messages": messages}))
@@ -114,11 +128,15 @@ pub fn parse_sse_line(line: &str) -> Result<Sse, String> {
     if data == "[DONE]" {
         return Ok(Sse::Done);
     }
-    let v: Value = serde_json::from_str(data).map_err(|e| format!("bad stream chunk from the model: {e}: {data}"))?;
+    let v: Value = serde_json::from_str(data)
+        .map_err(|e| format!("bad stream chunk from the model: {e}: {data}"))?;
     if let Some(err) = v.get("error") {
         return Err(format!("the model returned an error: {err}"));
     }
-    match v.pointer("/choices/0/delta/content").and_then(Value::as_str) {
+    match v
+        .pointer("/choices/0/delta/content")
+        .and_then(Value::as_str)
+    {
         Some(t) if !t.is_empty() => Ok(Sse::Token(t.to_owned())),
         _ => Ok(Sse::Skip),
     }
@@ -144,8 +162,15 @@ pub fn stream(
     let status = response.status();
     let reader = BufReader::new(response.into_body().into_reader());
     if !status.is_success() {
-        let text: String = reader.lines().map_while(Result::ok).collect::<Vec<_>>().join("\n");
-        return Err(format!("{url}: HTTP {status}: {}", text.chars().take(600).collect::<String>()));
+        let text: String = reader
+            .lines()
+            .map_while(Result::ok)
+            .collect::<Vec<_>>()
+            .join("\n");
+        return Err(format!(
+            "{url}: HTTP {status}: {}",
+            text.chars().take(600).collect::<String>()
+        ));
     }
     for line in reader.lines() {
         if cancel.load(Ordering::Relaxed) {
@@ -168,11 +193,19 @@ mod tests {
 
     #[test]
     fn sse_lines() {
-        assert_eq!(parse_sse_line(r#"data: {"choices":[{"delta":{"content":"{\"v"}}]}"#), Ok(Sse::Token("{\"v".into())));
+        assert_eq!(
+            parse_sse_line(r#"data: {"choices":[{"delta":{"content":"{\"v"}}]}"#),
+            Ok(Sse::Token("{\"v".into()))
+        );
         assert_eq!(parse_sse_line("data: [DONE]"), Ok(Sse::Done));
         assert_eq!(parse_sse_line(": keep-alive"), Ok(Sse::Skip));
-        assert_eq!(parse_sse_line(r#"data: {"choices":[{"delta":{"role":"assistant"}}]}"#), Ok(Sse::Skip));
-        assert!(parse_sse_line(r#"data: {"error":{"message":"quota"}}"#).unwrap_err().contains("quota"));
+        assert_eq!(
+            parse_sse_line(r#"data: {"choices":[{"delta":{"role":"assistant"}}]}"#),
+            Ok(Sse::Skip)
+        );
+        assert!(parse_sse_line(r#"data: {"error":{"message":"quota"}}"#)
+            .unwrap_err()
+            .contains("quota"));
         assert!(parse_sse_line("data: {nope").is_err());
     }
 
@@ -180,17 +213,44 @@ mod tests {
     fn only_the_latest_screenshot_is_sent() {
         let shot = Arc::new(Pixmap::new(2, 2).unwrap());
         let turns = vec![
-            Turn::User { text: "a".into(), shot: shot.clone() },
+            Turn::User {
+                text: "a".into(),
+                shot: shot.clone(),
+            },
             Turn::Assistant { text: "{}".into() },
-            Turn::User { text: "b".into(), shot },
+            Turn::User {
+                text: "b".into(),
+                shot,
+            },
         ];
-        let cfg = ModelConfig { base_url: "x".into(), model: "m".into(), key_var: "K".into(), key: "k".into() };
+        let cfg = ModelConfig {
+            base_url: "x".into(),
+            model: "m".into(),
+            key_var: "K".into(),
+            key: "k".into(),
+        };
         let body = request_body(&cfg, &turns, 1920, 1080).unwrap();
         let msgs = body["messages"].as_array().unwrap();
         assert_eq!(msgs.len(), 4);
         assert_eq!(msgs[1]["content"], "a");
-        assert!(msgs[3]["content"][1]["image_url"]["url"].as_str().unwrap().starts_with("data:image/png;base64,"));
+        assert!(msgs[3]["content"][1]["image_url"]["url"]
+            .as_str()
+            .unwrap()
+            .starts_with("data:image/png;base64,"));
         assert!(msgs[0]["content"].as_str().unwrap().contains("1920x1080"));
-        assert!(msgs[0]["content"].as_str().unwrap().contains("highlight {x*"));
+        assert!(msgs[0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("Highlight(x: number, y: number"));
+    }
+
+    #[test]
+    fn the_prompt_example_is_a_valid_reply() {
+        let prompt = system_prompt(1920, 1080);
+        let example = prompt.split("Example:\n").nth(1).unwrap();
+        let root = crate::lang::parse(example, true).unwrap().unwrap();
+        let (anchors, panel) = crate::anchors::split(&root, true).unwrap();
+        assert_eq!(anchors.len(), 2);
+        crate::panel::Panel::layout(&panel.unwrap(), crate::view::CARD_W).unwrap();
     }
 }

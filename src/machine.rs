@@ -52,11 +52,18 @@ pub enum State {
     /// Nothing on screen.
     Idle,
     /// The overlay is hidden and the screen is being captured.
-    Capturing { turns: Vec<Turn>, then: AfterCapture },
+    Capturing {
+        turns: Vec<Turn>,
+        then: AfterCapture,
+    },
     /// The user is typing a question into the overlay's prompt. `shot` is
     /// `None` for a follow-up: the screen is captured when it is sent, so
     /// the model sees what changed since the last answer.
-    Interacting { turns: Vec<Turn>, shot: Option<Shot>, input: String },
+    Interacting {
+        turns: Vec<Turn>,
+        shot: Option<Shot>,
+        input: String,
+    },
     /// The request is sent; no token has arrived yet.
     Asking { turns: Vec<Turn> },
     /// Tokens are arriving and the UI builds itself from `reply`.
@@ -72,7 +79,9 @@ pub enum State {
 #[derive(Clone, Debug)]
 pub enum Event {
     /// The hotkey or `weaver-overlay ask`, with or without a question.
-    Trigger { question: Option<String> },
+    Trigger {
+        question: Option<String>,
+    },
     Captured(Shot),
     CaptureFailed(String),
     Key(Key),
@@ -82,7 +91,9 @@ pub enum Event {
     Done,
     AskFailed(String),
     /// A button or `@ToAssistant` action in the reply was pressed.
-    Pressed { message: String },
+    Pressed {
+        message: String,
+    },
     FadedOut,
     /// Anything else went wrong (a backend call, a bad press): shown on
     /// screen from any state.
@@ -96,7 +107,9 @@ pub enum Effect {
     Capture,
     ShowOverlay(Keyboard),
     /// Send the conversation; its last turn is the new question.
-    Ask { turns: Vec<Turn> },
+    Ask {
+        turns: Vec<Turn>,
+    },
     /// Drop the running request: its tokens must never reach the state.
     CancelAsk,
     FadeOut,
@@ -151,12 +164,23 @@ fn restart(question: Option<String>, was_asking: bool) -> (State, Vec<Effect>) {
         effects.push(Effect::CancelAsk);
     }
     effects.extend([Effect::HideOverlay, Effect::Capture]);
-    (State::Capturing { turns: Vec::new(), then }, effects)
+    (
+        State::Capturing {
+            turns: Vec::new(),
+            then,
+        },
+        effects,
+    )
 }
 
 fn ask(mut turns: Vec<Turn>, text: String, shot: Shot) -> (State, Vec<Effect>) {
     turns.push(Turn::User { text, shot });
-    let effects = vec![Effect::ShowOverlay(Keyboard::OnDemand), Effect::Ask { turns: turns.clone() }];
+    let effects = vec![
+        Effect::ShowOverlay(Keyboard::OnDemand),
+        Effect::Ask {
+            turns: turns.clone(),
+        },
+    ];
     (State::Asking { turns }, effects)
 }
 
@@ -188,16 +212,28 @@ pub fn reduce(state: State, event: Event) -> (State, Vec<Effect>) {
 
         (S::Capturing { turns, then }, Event::Captured(shot)) => match then {
             AfterCapture::Prompt => (
-                S::Interacting { turns, shot: Some(shot), input: String::new() },
+                S::Interacting {
+                    turns,
+                    shot: Some(shot),
+                    input: String::new(),
+                },
                 vec![Effect::ShowOverlay(Keyboard::Exclusive)],
             ),
             AfterCapture::Ask(question) => ask(turns, question, shot),
         },
-        (S::Capturing { .. }, Event::CaptureFailed(message)) => {
-            (S::Error { message }, vec![Effect::ShowOverlay(Keyboard::OnDemand)])
-        }
+        (S::Capturing { .. }, Event::CaptureFailed(message)) => (
+            S::Error { message },
+            vec![Effect::ShowOverlay(Keyboard::OnDemand)],
+        ),
 
-        (S::Interacting { turns, shot, mut input }, Event::Key(key)) => match key {
+        (
+            S::Interacting {
+                turns,
+                shot,
+                mut input,
+            },
+            Event::Key(key),
+        ) => match key {
             Key::Char(c) => {
                 input.push(c);
                 (S::Interacting { turns, shot, input }, vec![])
@@ -206,11 +242,16 @@ pub fn reduce(state: State, event: Event) -> (State, Vec<Effect>) {
                 input.pop();
                 (S::Interacting { turns, shot, input }, vec![])
             }
-            Key::Enter if input.trim().is_empty() => (S::Interacting { turns, shot, input }, vec![]),
+            Key::Enter if input.trim().is_empty() => {
+                (S::Interacting { turns, shot, input }, vec![])
+            }
             Key::Enter => match shot {
                 Some(shot) => ask(turns, input, shot),
                 None => (
-                    S::Capturing { turns, then: AfterCapture::Ask(input) },
+                    S::Capturing {
+                        turns,
+                        then: AfterCapture::Ask(input),
+                    },
                     vec![Effect::HideOverlay, Effect::Capture],
                 ),
             },
@@ -227,18 +268,29 @@ pub fn reduce(state: State, event: Event) -> (State, Vec<Effect>) {
             (S::Showing { turns }, vec![])
         }
         (S::Asking { .. }, Event::Done) => (
-            S::Error { message: "the model returned an empty reply".into() },
+            S::Error {
+                message: "the model returned an empty reply".into(),
+            },
             vec![],
         ),
-        (S::Asking { .. } | S::Streaming { .. }, Event::AskFailed(message)) => (S::Error { message }, vec![]),
+        (S::Asking { .. } | S::Streaming { .. }, Event::AskFailed(message)) => {
+            (S::Error { message }, vec![])
+        }
         (S::Asking { .. } | S::Streaming { .. }, Event::Key(Key::Escape)) => dismiss(true),
 
         (S::Showing { turns }, Event::Pressed { message }) => (
-            S::Capturing { turns, then: AfterCapture::Ask(message) },
+            S::Capturing {
+                turns,
+                then: AfterCapture::Ask(message),
+            },
             vec![Effect::HideOverlay, Effect::Capture],
         ),
         (S::Showing { turns }, Event::Key(Key::Char(c))) => (
-            S::Interacting { turns, shot: None, input: c.to_string() },
+            S::Interacting {
+                turns,
+                shot: None,
+                input: c.to_string(),
+            },
             vec![Effect::ShowOverlay(Keyboard::Exclusive)],
         ),
         (S::Showing { .. } | S::Error { .. }, Event::Key(Key::Escape)) => dismiss(false),
@@ -268,24 +320,35 @@ mod tests {
     }
 
     fn trigger(q: Option<&str>) -> Event {
-        Event::Trigger { question: q.map(str::to_owned) }
+        Event::Trigger {
+            question: q.map(str::to_owned),
+        }
     }
 
     #[test]
     fn trigger_with_question_captures_then_asks() {
         let (s, fx) = reduce(State::Idle, trigger(Some("where is wifi?")));
-        assert!(matches!(&s, State::Capturing { then: AfterCapture::Ask(q), .. } if q == "where is wifi?"));
+        assert!(
+            matches!(&s, State::Capturing { then: AfterCapture::Ask(q), .. } if q == "where is wifi?")
+        );
         assert!(matches!(fx[..], [Effect::HideOverlay, Effect::Capture]));
         let (s, fx) = reduce(s, Event::Captured(shot()));
         assert!(matches!(&s, State::Asking { turns } if turns.len() == 1));
-        assert!(matches!(&fx[..], [Effect::ShowOverlay(Keyboard::OnDemand), Effect::Ask { turns }] if turns.len() == 1));
+        assert!(
+            matches!(&fx[..], [Effect::ShowOverlay(Keyboard::OnDemand), Effect::Ask { turns }] if turns.len() == 1)
+        );
         assert_eq!(s.question(), Some("where is wifi?"));
     }
 
     #[test]
     fn blank_question_opens_the_prompt() {
-        let (s, _) = run(State::Idle, vec![trigger(Some("  ")), Event::Captured(shot())]);
-        assert!(matches!(s, State::Interacting { shot: Some(_), ref input, .. } if input.is_empty()));
+        let (s, _) = run(
+            State::Idle,
+            vec![trigger(Some("  ")), Event::Captured(shot())],
+        );
+        assert!(
+            matches!(s, State::Interacting { shot: Some(_), ref input, .. } if input.is_empty())
+        );
     }
 
     #[test]
@@ -304,8 +367,13 @@ mod tests {
         );
         assert_eq!(s.question(), Some("hi"));
         assert!(matches!(s, State::Asking { .. }));
-        assert!(fx.iter().any(|e| matches!(e, Effect::ShowOverlay(Keyboard::Exclusive))));
-        assert_eq!(fx.iter().filter(|e| matches!(e, Effect::Capture)).count(), 1);
+        assert!(fx
+            .iter()
+            .any(|e| matches!(e, Effect::ShowOverlay(Keyboard::Exclusive))));
+        assert_eq!(
+            fx.iter().filter(|e| matches!(e, Effect::Capture)).count(),
+            1
+        );
     }
 
     #[test]
@@ -335,7 +403,10 @@ mod tests {
 
     #[test]
     fn done_without_tokens_is_an_error() {
-        let (s, _) = run(State::Idle, vec![trigger(Some("q")), Event::Captured(shot()), Event::Done]);
+        let (s, _) = run(
+            State::Idle,
+            vec![trigger(Some("q")), Event::Captured(shot()), Event::Done],
+        );
         assert!(matches!(s, State::Error { .. }));
     }
 
@@ -343,9 +414,19 @@ mod tests {
     fn press_continues_with_a_fresh_capture() {
         let (s, _) = run(
             State::Idle,
-            vec![trigger(Some("q")), Event::Captured(shot()), Event::Token("x".into()), Event::Done],
+            vec![
+                trigger(Some("q")),
+                Event::Captured(shot()),
+                Event::Token("x".into()),
+                Event::Done,
+            ],
         );
-        let (s, fx) = reduce(s, Event::Pressed { message: "next step".into() });
+        let (s, fx) = reduce(
+            s,
+            Event::Pressed {
+                message: "next step".into(),
+            },
+        );
         assert!(matches!(fx[..], [Effect::HideOverlay, Effect::Capture]));
         let (s, fx) = reduce(s, Event::Captured(shot()));
         // question, answer, follow-up
@@ -357,14 +438,29 @@ mod tests {
     fn typing_while_showing_starts_a_follow_up_that_recaptures() {
         let (s, _) = run(
             State::Idle,
-            vec![trigger(Some("q")), Event::Captured(shot()), Event::Token("x".into()), Event::Done],
+            vec![
+                trigger(Some("q")),
+                Event::Captured(shot()),
+                Event::Token("x".into()),
+                Event::Done,
+            ],
         );
         let (s, fx) = reduce(s, Event::Key(Key::Char('w')));
         assert!(matches!(&s, State::Interacting { shot: None, input, .. } if input == "w"));
         assert!(matches!(fx[..], [Effect::ShowOverlay(Keyboard::Exclusive)]));
-        assert_eq!(s.reply(), Some("x"), "the last answer stays on screen while typing");
+        assert_eq!(
+            s.reply(),
+            Some("x"),
+            "the last answer stays on screen while typing"
+        );
         let (s, fx) = reduce(s, Event::Key(Key::Enter));
-        assert!(matches!(s, State::Capturing { then: AfterCapture::Ask(_), .. }));
+        assert!(matches!(
+            s,
+            State::Capturing {
+                then: AfterCapture::Ask(_),
+                ..
+            }
+        ));
         assert!(matches!(fx[..], [Effect::HideOverlay, Effect::Capture]));
     }
 
@@ -372,7 +468,11 @@ mod tests {
     fn escape_while_streaming_cancels_and_fades() {
         let (s, _) = run(
             State::Idle,
-            vec![trigger(Some("q")), Event::Captured(shot()), Event::Token("x".into())],
+            vec![
+                trigger(Some("q")),
+                Event::Captured(shot()),
+                Event::Token("x".into()),
+            ],
         );
         let (s, fx) = reduce(s, Event::Key(Key::Escape));
         assert!(matches!(s, State::Dismissing));
@@ -384,7 +484,13 @@ mod tests {
 
     #[test]
     fn late_tokens_after_dismiss_are_ignored() {
-        for state in [State::Idle, State::Dismissing, State::Error { message: "x".into() }] {
+        for state in [
+            State::Idle,
+            State::Dismissing,
+            State::Error {
+                message: "x".into(),
+            },
+        ] {
             let (s, fx) = reduce(state.clone(), Event::Token("late".into()));
             assert_eq!(format!("{s:?}"), format!("{state:?}"));
             assert!(fx.is_empty());
@@ -395,16 +501,29 @@ mod tests {
     fn retrigger_while_streaming_cancels_and_restarts_fresh() {
         let (s, _) = run(
             State::Idle,
-            vec![trigger(Some("q")), Event::Captured(shot()), Event::Token("x".into())],
+            vec![
+                trigger(Some("q")),
+                Event::Captured(shot()),
+                Event::Token("x".into()),
+            ],
         );
         let (s, fx) = reduce(s, trigger(Some("other")));
-        assert!(matches!(fx[..], [Effect::CancelAsk, Effect::HideOverlay, Effect::Capture]));
-        assert!(s.turns().is_empty(), "a new trigger starts a new conversation");
+        assert!(matches!(
+            fx[..],
+            [Effect::CancelAsk, Effect::HideOverlay, Effect::Capture]
+        ));
+        assert!(
+            s.turns().is_empty(),
+            "a new trigger starts a new conversation"
+        );
     }
 
     #[test]
     fn capture_failure_is_shown_until_escape() {
-        let (s, fx) = run(State::Idle, vec![trigger(None), Event::CaptureFailed("no screencopy".into())]);
+        let (s, fx) = run(
+            State::Idle,
+            vec![trigger(None), Event::CaptureFailed("no screencopy".into())],
+        );
         assert!(matches!(&s, State::Error { message } if message == "no screencopy"));
         assert!(fx.iter().any(|e| matches!(e, Effect::ShowOverlay(_))));
         let (s, _) = reduce(s, Event::Key(Key::Escape));
@@ -415,7 +534,12 @@ mod tests {
     fn ask_failure_while_streaming_is_an_error() {
         let (s, _) = run(
             State::Idle,
-            vec![trigger(Some("q")), Event::Captured(shot()), Event::Token("x".into()), Event::AskFailed("503".into())],
+            vec![
+                trigger(Some("q")),
+                Event::Captured(shot()),
+                Event::Token("x".into()),
+                Event::AskFailed("503".into()),
+            ],
         );
         assert!(matches!(&s, State::Error { message } if message == "503"));
     }
@@ -425,17 +549,30 @@ mod tests {
         let (s, _) = reduce(State::Idle, trigger(None));
         let (s, fx) = reduce(s, Event::Key(Key::Char('a')));
         assert!(matches!(s, State::Capturing { .. }) && fx.is_empty());
-        let (s, _) = run(State::Idle, vec![trigger(Some("q")), Event::Captured(shot())]);
+        let (s, _) = run(
+            State::Idle,
+            vec![trigger(Some("q")), Event::Captured(shot())],
+        );
         let (s, fx) = reduce(s, Event::Key(Key::Char('a')));
         assert!(matches!(s, State::Asking { .. }) && fx.is_empty());
     }
 
     #[test]
     fn fail_from_anywhere_shows_the_error() {
-        let (s, _) = run(State::Idle, vec![trigger(Some("q")), Event::Captured(shot()), Event::Token("x".into())]);
+        let (s, _) = run(
+            State::Idle,
+            vec![
+                trigger(Some("q")),
+                Event::Captured(shot()),
+                Event::Token("x".into()),
+            ],
+        );
         let (s, fx) = reduce(s, Event::Fail("bad press".into()));
         assert!(matches!(&s, State::Error { message } if message == "bad press"));
-        assert!(matches!(fx[..], [Effect::CancelAsk, Effect::ShowOverlay(Keyboard::OnDemand)]));
+        assert!(matches!(
+            fx[..],
+            [Effect::CancelAsk, Effect::ShowOverlay(Keyboard::OnDemand)]
+        ));
     }
 
     /// Invariant: only states that draw something ask for the overlay, and
@@ -443,10 +580,25 @@ mod tests {
     #[test]
     fn every_capture_follows_a_hide() {
         let scripts = vec![
-            vec![trigger(Some("q")), Event::Captured(shot()), Event::Token("x".into()), Event::Done,
-                 Event::Pressed { message: "m".into() }],
-            vec![trigger(None), Event::Captured(shot()), Event::Key(Key::Char('a')), Event::Key(Key::Enter),
-                 Event::Token("x".into()), Event::Done, Event::Key(Key::Char('b')), Event::Key(Key::Enter)],
+            vec![
+                trigger(Some("q")),
+                Event::Captured(shot()),
+                Event::Token("x".into()),
+                Event::Done,
+                Event::Pressed {
+                    message: "m".into(),
+                },
+            ],
+            vec![
+                trigger(None),
+                Event::Captured(shot()),
+                Event::Key(Key::Char('a')),
+                Event::Key(Key::Enter),
+                Event::Token("x".into()),
+                Event::Done,
+                Event::Key(Key::Char('b')),
+                Event::Key(Key::Enter),
+            ],
         ];
         for script in scripts {
             let (_, fx) = run(State::Idle, script);

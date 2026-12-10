@@ -54,7 +54,9 @@ impl Request {
         let line = line.trim_end_matches(['\r', '\n']);
         match line.split_once(' ') {
             _ if line == "ask" => Ok(Request::Ask(None)),
-            Some(("ask", q)) => Ok(Request::Ask(Some(q.to_owned()).filter(|q| !q.trim().is_empty()))),
+            Some(("ask", q)) => Ok(Request::Ask(
+                Some(q.to_owned()).filter(|q| !q.trim().is_empty()),
+            )),
             _ if line == "dismiss" => Ok(Request::Dismiss),
             _ if line == "quit" => Ok(Request::Quit),
             _ => Err(format!("unknown request `{line}`")),
@@ -65,14 +67,22 @@ impl Request {
 /// Send `req` to a running daemon and wait for its answer.
 pub fn send(socket: &Path, req: &Request) -> Result<(), String> {
     let mut s = UnixStream::connect(socket).map_err(|e| {
-        format!("no weaver-overlay daemon at {} ({e}); start one with `weaver-overlay daemon`", socket.display())
+        format!(
+            "no weaver-overlay daemon at {} ({e}); start one with `weaver-overlay daemon`",
+            socket.display()
+        )
     })?;
     writeln!(s, "{}", req.encode()).map_err(|e| format!("{}: {e}", socket.display()))?;
     let mut answer = String::new();
-    BufReader::new(s).read_line(&mut answer).map_err(|e| format!("{}: {e}", socket.display()))?;
+    BufReader::new(s)
+        .read_line(&mut answer)
+        .map_err(|e| format!("{}: {e}", socket.display()))?;
     match answer.trim_end() {
         "ok" => Ok(()),
-        other => Err(format!("daemon: {}", other.strip_prefix("error: ").unwrap_or(other))),
+        other => Err(format!(
+            "daemon: {}",
+            other.strip_prefix("error: ").unwrap_or(other)
+        )),
     }
 }
 
@@ -81,7 +91,10 @@ pub enum Replies {
     Model(ModelConfig),
     /// Stream a canned reply file at `chars_per_sec`: for trying the overlay
     /// without a model (and for live tests).
-    Canned { path: PathBuf, chars_per_sec: usize },
+    Canned {
+        path: PathBuf,
+        chars_per_sec: usize,
+    },
 }
 
 pub struct DaemonOptions {
@@ -133,14 +146,21 @@ impl Drop for Daemon {
 impl Daemon {
     pub fn start(opts: DaemonOptions) -> Result<Daemon, String> {
         if UnixStream::connect(&opts.socket).is_ok() {
-            return Err(format!("a weaver-overlay daemon is already listening on {}", opts.socket.display()));
+            return Err(format!(
+                "a weaver-overlay daemon is already listening on {}",
+                opts.socket.display()
+            ));
         }
         // A socket file nobody answers on is left over from a crash.
         let _ = std::fs::remove_file(&opts.socket);
-        let listener =
-            UnixListener::bind(&opts.socket).map_err(|e| format!("cannot listen on {}: {e}", opts.socket.display()))?;
+        let listener = UnixListener::bind(&opts.socket)
+            .map_err(|e| format!("cannot listen on {}: {e}", opts.socket.display()))?;
         listener.set_nonblocking(true).map_err(|e| e.to_string())?;
-        let backend = backend::open(opts.backend, opts.hotkey.as_deref(), opts.capture_cmd.is_some())?;
+        let backend = backend::open(
+            opts.backend,
+            opts.hotkey.as_deref(),
+            opts.capture_cmd.is_some(),
+        )?;
         let (w, h) = backend.size();
         let (tx, rx) = channel();
         let (wake_tx, wake_rx) = UnixStream::pair().map_err(|e| e.to_string())?;
@@ -173,7 +193,11 @@ impl Daemon {
             Trigger::Hotkey(k) => format!("hotkey {k} or `weaver-overlay ask`"),
             Trigger::External => "`weaver-overlay ask` (bind it in your compositor)".into(),
         };
-        format!("weaver-overlay: {} backend, {w}x{h}, socket {}, trigger: {trigger}", self.backend.name(), self.socket.display())
+        format!(
+            "weaver-overlay: {} backend, {w}x{h}, socket {}, trigger: {trigger}",
+            self.backend.name(),
+            self.socket.display()
+        )
     }
 
     pub fn run(&mut self) -> Result<(), String> {
@@ -182,7 +206,10 @@ impl Daemon {
         while !self.quit {
             self.backend.flush()?;
             let animating = self.visible && self.dirty;
-            let timeout = animating.then_some(Timespec { tv_sec: 0, tv_nsec: frame.as_nanos() as i64 });
+            let timeout = animating.then_some(Timespec {
+                tv_sec: 0,
+                tv_nsec: frame.as_nanos() as i64,
+            });
             let mut fds = [
                 PollFd::from_borrowed_fd(self.backend.fd(), PollFlags::IN),
                 PollFd::new(&self.listener, PollFlags::IN),
@@ -222,10 +249,16 @@ impl Daemon {
             };
             // Clients write one short line right away; don't let a stuck one
             // freeze the overlay.
-            stream.set_read_timeout(Some(Duration::from_millis(500))).map_err(|e| e.to_string())?;
+            stream
+                .set_read_timeout(Some(Duration::from_millis(500)))
+                .map_err(|e| e.to_string())?;
             let mut line = String::new();
             let mut reader = BufReader::new(&stream);
-            let answer = match reader.read_line(&mut line).map_err(|e| e.to_string()).and_then(|_| Request::decode(&line)) {
+            let answer = match reader
+                .read_line(&mut line)
+                .map_err(|e| e.to_string())
+                .and_then(|_| Request::decode(&line))
+            {
                 Ok(req) => {
                     self.on_request(req)?;
                     "ok".to_owned()
@@ -334,7 +367,9 @@ impl Daemon {
                     None => self.backend.capture(),
                 };
                 Ok(Some(match shot {
-                    Ok(px) if (px.width(), px.height()) == self.backend.size() => Event::Captured(Arc::new(px)),
+                    Ok(px) if (px.width(), px.height()) == self.backend.size() => {
+                        Event::Captured(Arc::new(px))
+                    }
                     Ok(px) => Event::CaptureFailed(format!(
                         "the capture is {}x{} but the overlay is {:?}",
                         px.width(),
@@ -375,7 +410,10 @@ impl Daemon {
         self.generation += 1;
         let generation = self.generation;
         let cancel = Arc::new(AtomicBool::new(false));
-        self.request = Some(Request2 { generation, cancel: cancel.clone() });
+        self.request = Some(Request2 {
+            generation,
+            cancel: cancel.clone(),
+        });
         let tx = self.tx.clone();
         let wake = Arc::new(self.wake_tx.try_clone().expect("dup of a socketpair end"));
         let send = move |m: ModelMsg| {
@@ -394,12 +432,16 @@ impl Daemon {
                     Ok(())
                 })
             }
-            Replies::Canned { path, chars_per_sec } => {
+            Replies::Canned {
+                path,
+                chars_per_sec,
+            } => {
                 let (path, rate) = (path.clone(), (*chars_per_sec).max(1));
                 let send = send.clone();
                 let cancel = cancel.clone();
                 Box::new(move || {
-                    let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+                    let text = std::fs::read_to_string(&path)
+                        .map_err(|e| format!("{}: {e}", path.display()))?;
                     // A model takes a moment before the first token.
                     std::thread::sleep(Duration::from_millis(700));
                     let chars: Vec<char> = text.chars().collect();
@@ -426,10 +468,20 @@ impl Daemon {
     fn sync_view(&mut self) -> Result<(), String> {
         self.dirty = true;
         let shown = match &self.state {
-            State::Idle | State::Capturing { .. } | State::Dismissing | State::Streaming { .. } => Ok(()),
+            State::Idle | State::Capturing { .. } | State::Dismissing | State::Streaming { .. } => {
+                Ok(())
+            }
             State::Interacting { input, turns, .. } => {
-                let question = (!turns.is_empty()).then(|| self.state.question().map(str::to_owned)).flatten();
-                self.view.set(Card::Prompt { input: input.clone(), question }, vec![])
+                let question = (!turns.is_empty())
+                    .then(|| self.state.question().map(str::to_owned))
+                    .flatten();
+                self.view.set(
+                    Card::Prompt {
+                        input: input.clone(),
+                        question,
+                    },
+                    vec![],
+                )
             }
             State::Asking { .. } => {
                 let q = self.state.question().unwrap_or_default().to_owned();
@@ -471,10 +523,16 @@ impl Daemon {
         let now = self.view.bounds();
         let damage = match (self.last_bounds, now) {
             (Some(a), Some(b)) => a.union(&b),
-            (a, b) => a.or(b).unwrap_or(Rect { x: 0.0, y: 0.0, w: 1.0, h: 1.0 }),
+            (a, b) => a.or(b).unwrap_or(Rect {
+                x: 0.0,
+                y: 0.0,
+                w: 1.0,
+                h: 1.0,
+            }),
         };
         self.last_bounds = now;
-        self.backend.present(&frame, damage, &self.view.input_rects())
+        self.backend
+            .present(&frame, damage, &self.view.input_rects())
     }
 }
 
@@ -485,14 +543,18 @@ pub fn snap(kind: backend::Kind, capture_cmd: Option<&str>, out: &Path) -> Resul
         Some(cmd) => backend::capture_with(cmd)?,
         None => backend::open(kind, None, false)?.capture()?,
     };
-    shot.save_png(out).map_err(|e| format!("{}: {e}", out.display()))
+    shot.save_png(out)
+        .map_err(|e| format!("{}: {e}", out.display()))
 }
 
 /// `weaver-overlay check`: does the backend start, and what does it offer?
 pub fn check(kind: backend::Kind) -> Result<String, String> {
     let b = backend::open(kind, None, false)?;
     let (w, h) = b.size();
-    Ok(format!("{} backend OK: {w}x{h}, overlay + input region + capture available", b.name()))
+    Ok(format!(
+        "{} backend OK: {w}x{h}, overlay + input region + capture available",
+        b.name()
+    ))
 }
 
 #[cfg(test)]
@@ -501,7 +563,12 @@ mod tests {
 
     #[test]
     fn requests_round_trip() {
-        for r in [Request::Ask(None), Request::Ask(Some("where is wifi?".into())), Request::Dismiss, Request::Quit] {
+        for r in [
+            Request::Ask(None),
+            Request::Ask(Some("where is wifi?".into())),
+            Request::Dismiss,
+            Request::Quit,
+        ] {
             assert_eq!(Request::decode(&r.encode()), Ok(r));
         }
         assert_eq!(Request::decode("ask   "), Ok(Request::Ask(None)));
@@ -517,6 +584,9 @@ mod tests {
 
     #[test]
     fn socket_path_honours_explicit() {
-        assert_eq!(socket_path(Some(Path::new("/x/s"))).unwrap(), PathBuf::from("/x/s"));
+        assert_eq!(
+            socket_path(Some(Path::new("/x/s"))).unwrap(),
+            PathBuf::from("/x/s")
+        );
     }
 }

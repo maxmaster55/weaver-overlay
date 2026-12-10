@@ -42,22 +42,37 @@ pub fn parse(text: &str, complete: bool) -> Result<Option<Element>, String> {
     let mut order = Vec::new();
     for s in stmts {
         if s.lhs == Lhs::State {
-            return Err(format!("`${}`: state is not supported in overlay replies", s.id));
+            return Err(format!(
+                "`${}`: state is not supported in overlay replies",
+                s.id
+            ));
         }
         let tokens: Vec<Tok> = s.tokens;
         let partial = was_open && Some(&s.id) == last.as_ref();
         order.push(s.id.clone());
-        defs.insert(s.id, (openui_lang::expr::parse_expression(&tokens), partial));
+        defs.insert(
+            s.id,
+            (openui_lang::expr::parse_expression(&tokens), partial),
+        );
     }
     let entry = if defs.contains_key("root") {
         Some("root".to_owned())
     } else {
-        order.into_iter().find(|id| matches!(&defs[id].0, Expr::Call { name, .. } if name == ROOT))
+        order
+            .into_iter()
+            .find(|id| matches!(&defs[id].0, Expr::Call { name, .. } if name == ROOT))
     };
     let Some(entry) = entry else {
-        return if complete { Err("no `root = Card([...])` statement in the reply".into()) } else { Ok(None) };
+        return if complete {
+            Err("no `root = Card([...])` statement in the reply".into())
+        } else {
+            Ok(None)
+        };
     };
-    let eval = Eval { defs: &defs, complete };
+    let eval = Eval {
+        defs: &defs,
+        complete,
+    };
     let (expr, partial) = &defs[&entry];
     match eval.expr(expr, &entry, *partial, 0)? {
         Some(v) => Element::from_value(&v, &entry).map(Some),
@@ -73,9 +88,17 @@ struct Eval<'a> {
 
 impl Eval<'_> {
     /// `None` means "not here yet" and only happens while streaming.
-    fn expr(&self, e: &Expr, path: &str, partial: bool, depth: usize) -> Result<Option<Value>, String> {
+    fn expr(
+        &self,
+        e: &Expr,
+        path: &str,
+        partial: bool,
+        depth: usize,
+    ) -> Result<Option<Value>, String> {
         if depth > MAX_DEPTH {
-            return Err(format!("{path}: references nest deeper than {MAX_DEPTH} (a cycle?)"));
+            return Err(format!(
+                "{path}: references nest deeper than {MAX_DEPTH} (a cycle?)"
+            ));
         }
         Ok(Some(match e {
             Expr::Str(s) => Value::String(s.clone()),
@@ -101,12 +124,22 @@ impl Eval<'_> {
                 Value::Object(out)
             }
             Expr::Ref(id) => match self.defs.get(id) {
-                Some((e, p)) => return self.expr(e, id, *p, depth + 1).map(|v| v.map(|v| with_id(v, id))),
+                Some((e, p)) => {
+                    return self
+                        .expr(e, id, *p, depth + 1)
+                        .map(|v| v.map(|v| with_id(v, id)))
+                }
                 None if self.complete => return Err(format!("{path}: `{id}` is never defined")),
                 None => return Ok(None),
             },
-            Expr::Call { name, syntax, args } => return self.call(name, *syntax, args, path, partial, depth),
-            other => return Err(format!("{path}: unsupported expression in an overlay reply: {other:?}")),
+            Expr::Call { name, syntax, args } => {
+                return self.call(name, *syntax, args, path, partial, depth)
+            }
+            other => {
+                return Err(format!(
+                    "{path}: unsupported expression in an overlay reply: {other:?}"
+                ))
+            }
         }))
     }
 
@@ -126,16 +159,24 @@ impl Eval<'_> {
         match (builtin_kind(name), syntax) {
             (Some(CallKind::Action), _) => return action(name, vals, path).map(Some),
             (Some(CallKind::Function), _) => {
-                return Err(format!("{path}: `{name}` is a data function; overlay replies hold no data"))
+                return Err(format!(
+                    "{path}: `{name}` is a data function; overlay replies hold no data"
+                ))
             }
-            (None, CallSyntax::At) => return Err(format!("{path}: `@{name}` is not an OpenUI action")),
+            (None, CallSyntax::At) => {
+                return Err(format!("{path}: `@{name}` is not an OpenUI action"))
+            }
             (None, CallSyntax::Plain) => {}
         }
         let mut props = Map::new();
         match library::component(name) {
             Some(c) => {
                 if vals.len() > c.params.len() {
-                    return Err(format!("{path}: {name} takes {} arguments, got {}", c.params.len(), vals.len()));
+                    return Err(format!(
+                        "{path}: {name} takes {} arguments, got {}",
+                        c.params.len(),
+                        vals.len()
+                    ));
                 }
                 for (param, v) in c.params.iter().zip(vals) {
                     props.insert((*param).to_owned(), v.unwrap_or(Value::Null));
@@ -143,10 +184,15 @@ impl Eval<'_> {
             }
             // Kept, so the panel can say it can't draw it instead of dropping it.
             None => {
-                props.insert("args".into(), Value::Array(vals.into_iter().flatten().collect()));
+                props.insert(
+                    "args".into(),
+                    Value::Array(vals.into_iter().flatten().collect()),
+                );
             }
         }
-        Ok(Some(json!({"type": "element", "typeName": name, "componentId": path, "props": props, "partial": partial})))
+        Ok(Some(
+            json!({"type": "element", "typeName": name, "componentId": path, "props": props, "partial": partial}),
+        ))
     }
 }
 
@@ -187,12 +233,18 @@ mod tests {
     #[test]
     fn parses_references_components_and_actions() {
         let root = parse(REPLY, true).unwrap().unwrap();
-        assert_eq!((root.type_name.as_str(), root.id.as_str()), ("Card", "root"));
+        assert_eq!(
+            (root.type_name.as_str(), root.id.as_str()),
+            ("Card", "root")
+        );
         let kids = root.elements("children").unwrap();
         assert_eq!(kids[0].id, "head");
         assert_eq!(kids[0].str("subtitle"), Some("Turn it on"));
         assert_eq!(kids[1].num("h"), Some(40.0));
-        assert_eq!(kids[2].props["action"], json!({"actions": [{"action": "ToAssistant", "args": ["next step"]}]}));
+        assert_eq!(
+            kids[2].props["action"],
+            json!({"actions": [{"action": "ToAssistant", "args": ["next step"]}]})
+        );
     }
 
     #[test]
@@ -208,10 +260,16 @@ mod tests {
 
     #[test]
     fn mistakes_fail_loudly() {
-        assert!(parse("root = Card([missing])", true).unwrap_err().contains("never defined"));
-        assert!(parse("root = Card([a])\na = b\nb = a", true).unwrap_err().contains("cycle"));
+        assert!(parse("root = Card([missing])", true)
+            .unwrap_err()
+            .contains("never defined"));
+        assert!(parse("root = Card([a])\na = b\nb = a", true)
+            .unwrap_err()
+            .contains("cycle"));
         assert!(parse("Nothing here", true).unwrap_err().contains("root"));
-        assert!(parse("$x = 1\nroot = Card([])", true).unwrap_err().contains("state"));
+        assert!(parse("$x = 1\nroot = Card([])", true)
+            .unwrap_err()
+            .contains("state"));
         let unknown = parse("root = Card([Chart(\"x\")])", true).unwrap().unwrap();
         assert_eq!(unknown.elements("children").unwrap()[0].type_name, "Chart");
     }

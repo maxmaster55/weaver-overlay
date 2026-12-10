@@ -1,0 +1,8 @@
+root = Card([hl, s1, arrow, head, body, guide, actions])
+hl = Highlight(1754, 1043, 34, 34)
+s1 = Step(1, 1771, 985, "Click the network icon")
+arrow = Arrow(1771, 1004, 1771, 1038)
+head = CardHeader("Connect to Wi-Fi", "Linux Mint, two clicks")
+body = TextContent("The network menu lives in the panel tray, just left of the volume icon.")
+guide = Steps([StepsItem("Open the network menu", "Click the icon in the bottom-right tray."), StepsItem("Pick your network", "Enter the password if it asks, then Connect.")])
+actions = Buttons([Button("I did it, what next?", @ToAssistant("I clicked the network icon, what next?")), Button("It's not there", @ToAssistant("I can't find the network icon"), "secondary")])

@@ -9,9 +9,9 @@ use resvg::tiny_skia::Pixmap;
 use x11rb::connection::{Connection, RequestConnection};
 use x11rb::protocol::shape::{self, ConnectionExt as _, SK, SO};
 use x11rb::protocol::xproto::{
-    ClipOrdering, ColormapAlloc, ConfigureWindowAux, ConnectionExt as _, CreateGCAux, CreateWindowAux, EventMask,
-    GrabMode, GrabStatus, ImageFormat, Keycode, ModMask, PropMode, Rectangle, StackMode, VisualClass, Window,
-    WindowClass,
+    ClipOrdering, ColormapAlloc, ConfigureWindowAux, ConnectionExt as _, CreateGCAux,
+    CreateWindowAux, EventMask, GrabMode, GrabStatus, ImageFormat, Keycode, ModMask, PropMode,
+    Rectangle, StackMode, VisualClass, Window, WindowClass,
 };
 use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
@@ -55,10 +55,15 @@ impl Hotkey {
             "comma" | "," => 0x2c,
             "semicolon" | ";" => 0x3b,
             "return" | "enter" => XK_RETURN,
-            k if k.starts_with('f') && k.len() > 1 && k[1..].parse::<u32>().is_ok_and(|n| (1..=12).contains(&n)) => {
+            k if k.starts_with('f')
+                && k.len() > 1
+                && k[1..].parse::<u32>().is_ok_and(|n| (1..=12).contains(&n)) =>
+            {
                 0xffbe + k[1..].parse::<u32>().expect("checked") - 1
             }
-            k if k.chars().count() == 1 && k.is_ascii() => k.chars().next().expect("one char") as u32,
+            k if k.chars().count() == 1 && k.is_ascii() => {
+                k.chars().next().expect("one char") as u32
+            }
             _ => return Err(format!("hotkey `{spec}`: unknown key `{key}`")),
         };
         Ok(Hotkey { mods, keysym })
@@ -102,7 +107,12 @@ fn err(what: &str) -> impl Fn(String) -> String + '_ {
 /// Lock and NumLock change the modifier state; a passive grab must list each
 /// combination or the hotkey dies when NumLock is on.
 fn lock_variants(mods: ModMask) -> [ModMask; 4] {
-    [mods, mods | ModMask::LOCK, mods | ModMask::M2, mods | ModMask::LOCK | ModMask::M2]
+    [
+        mods,
+        mods | ModMask::LOCK,
+        mods | ModMask::M2,
+        mods | ModMask::LOCK | ModMask::M2,
+    ]
 }
 
 impl X11 {
@@ -110,17 +120,27 @@ impl X11 {
     /// (`snap`/`check` pass none so they can run next to a daemon).
     pub fn open(hotkey: Option<&str>) -> Result<X11, String> {
         let hotkey_spec = hotkey.map(Hotkey::parse).transpose()?;
-        let (conn, screen_num) = x11rb::connect(None)
-            .map_err(|e| format!("X11: cannot connect to DISPLAY={:?}: {e}", std::env::var("DISPLAY").ok()))?;
+        let (conn, screen_num) = x11rb::connect(None).map_err(|e| {
+            format!(
+                "X11: cannot connect to DISPLAY={:?}: {e}",
+                std::env::var("DISPLAY").ok()
+            )
+        })?;
         if conn
             .extension_information(shape::X11_EXTENSION_NAME)
             .map_err(|e| err("query SHAPE")(e.to_string()))?
             .is_none()
         {
-            return Err("X11: the SHAPE extension is missing, so the overlay can't be click-through".into());
+            return Err(
+                "X11: the SHAPE extension is missing, so the overlay can't be click-through".into(),
+            );
         }
         let screen = &conn.setup().roots[screen_num];
-        let (root, width, height) = (screen.root, screen.width_in_pixels as u32, screen.height_in_pixels as u32);
+        let (root, width, height) = (
+            screen.root,
+            screen.width_in_pixels as u32,
+            screen.height_in_pixels as u32,
+        );
         let visual = screen
             .allowed_depths
             .iter()
@@ -149,7 +169,8 @@ impl X11 {
         }
 
         let cmap = conn.generate_id().map_err(|e| err("id")(e.to_string()))?;
-        conn.create_colormap(ColormapAlloc::NONE, cmap, root, visual).map_err(|e| err("colormap")(e.to_string()))?;
+        conn.create_colormap(ColormapAlloc::NONE, cmap, root, visual)
+            .map_err(|e| err("colormap")(e.to_string()))?;
         let win = conn.generate_id().map_err(|e| err("id")(e.to_string()))?;
         conn.create_window(
             32,
@@ -170,12 +191,25 @@ impl X11 {
                 .event_mask(EventMask::BUTTON_PRESS | EventMask::KEY_PRESS),
         )
         .map_err(|e| err("create window")(e.to_string()))?;
-        conn.change_property8(PropMode::REPLACE, win, x11rb::protocol::xproto::AtomEnum::WM_NAME, x11rb::protocol::xproto::AtomEnum::STRING, b"weaver-overlay")
-            .map_err(|e| err("name window")(e.to_string()))?;
-        conn.change_property8(PropMode::REPLACE, win, x11rb::protocol::xproto::AtomEnum::WM_CLASS, x11rb::protocol::xproto::AtomEnum::STRING, b"weaver-overlay\0weaver-overlay\0")
-            .map_err(|e| err("class window")(e.to_string()))?;
+        conn.change_property8(
+            PropMode::REPLACE,
+            win,
+            x11rb::protocol::xproto::AtomEnum::WM_NAME,
+            x11rb::protocol::xproto::AtomEnum::STRING,
+            b"weaver-overlay",
+        )
+        .map_err(|e| err("name window")(e.to_string()))?;
+        conn.change_property8(
+            PropMode::REPLACE,
+            win,
+            x11rb::protocol::xproto::AtomEnum::WM_CLASS,
+            x11rb::protocol::xproto::AtomEnum::STRING,
+            b"weaver-overlay\0weaver-overlay\0",
+        )
+        .map_err(|e| err("class window")(e.to_string()))?;
         let gc = conn.generate_id().map_err(|e| err("id")(e.to_string()))?;
-        conn.create_gc(gc, win, &CreateGCAux::new()).map_err(|e| err("gc")(e.to_string()))?;
+        conn.create_gc(gc, win, &CreateGCAux::new())
+            .map_err(|e| err("gc")(e.to_string()))?;
 
         let setup = conn.setup();
         let (min_keycode, max_keycode) = (setup.min_keycode, setup.max_keycode);
@@ -193,8 +227,9 @@ impl X11 {
         };
         let hk = match (&hotkey_spec, hotkey) {
             (Some(spec), Some(name)) => Some((
-                keycode_of(spec.keysym)
-                    .ok_or_else(|| format!("X11: no key on this keyboard produces the hotkey `{name}`"))?,
+                keycode_of(spec.keysym).ok_or_else(|| {
+                    format!("X11: no key on this keyboard produces the hotkey `{name}`")
+                })?,
                 spec.mods,
                 name.to_owned(),
             )),
@@ -225,7 +260,9 @@ impl X11 {
                     .grab_key(true, root, mods, code, GrabMode::ASYNC, GrabMode::ASYNC)
                     .map_err(|e| err("grab hotkey")(e.to_string()))?
                     .check()
-                    .map_err(|e| format!("X11: cannot grab `{name}` (another program owns it?): {e:?}"))?;
+                    .map_err(|e| {
+                        format!("X11: cannot grab `{name}` (another program owns it?): {e:?}")
+                    })?;
             }
         }
         Ok(x)
@@ -235,10 +272,23 @@ impl X11 {
         let rects: Vec<Rectangle> = rects
             .iter()
             .filter_map(|r| clamp_damage(*r, self.width, self.height))
-            .map(|(x, y, w, h)| Rectangle { x: x as i16, y: y as i16, width: w as u16, height: h as u16 })
+            .map(|(x, y, w, h)| Rectangle {
+                x: x as i16,
+                y: y as i16,
+                width: w as u16,
+                height: h as u16,
+            })
             .collect();
         self.conn
-            .shape_rectangles(SO::SET, SK::INPUT, ClipOrdering::UNSORTED, self.win, 0, 0, &rects)
+            .shape_rectangles(
+                SO::SET,
+                SK::INPUT,
+                ClipOrdering::UNSORTED,
+                self.win,
+                0,
+                0,
+                &rects,
+            )
             .map_err(|e| err("set input region")(e.to_string()))?;
         Ok(())
     }
@@ -257,10 +307,19 @@ impl X11 {
         for mods in lock_variants(ModMask::from(0u16)) {
             if on {
                 self.conn
-                    .grab_key(true, self.root, mods, self.escape, GrabMode::ASYNC, GrabMode::ASYNC)
+                    .grab_key(
+                        true,
+                        self.root,
+                        mods,
+                        self.escape,
+                        GrabMode::ASYNC,
+                        GrabMode::ASYNC,
+                    )
                     .map_err(|e| err("grab Escape")(e.to_string()))?;
             } else {
-                self.conn.ungrab_key(self.escape, self.root, mods).map_err(|e| err("ungrab Escape")(e.to_string()))?;
+                self.conn
+                    .ungrab_key(self.escape, self.root, mods)
+                    .map_err(|e| err("ungrab Escape")(e.to_string()))?;
             }
         }
         Ok(())
@@ -274,7 +333,13 @@ impl X11 {
                 for _ in 0..20 {
                     let status = self
                         .conn
-                        .grab_keyboard(true, self.win, CURRENT_TIME, GrabMode::ASYNC, GrabMode::ASYNC)
+                        .grab_keyboard(
+                            true,
+                            self.win,
+                            CURRENT_TIME,
+                            GrabMode::ASYNC,
+                            GrabMode::ASYNC,
+                        )
                         .map_err(|e| err("grab keyboard")(e.to_string()))?
                         .reply()
                         .map_err(|e| err("grab keyboard")(e.to_string()))?
@@ -289,7 +354,9 @@ impl X11 {
             }
             Some(Keyboard::Exclusive) => Ok(()),
             Some(Keyboard::OnDemand) | None if self.grabbed_keyboard => {
-                self.conn.ungrab_keyboard(CURRENT_TIME).map_err(|e| err("ungrab keyboard")(e.to_string()))?;
+                self.conn
+                    .ungrab_keyboard(CURRENT_TIME)
+                    .map_err(|e| err("ungrab keyboard")(e.to_string()))?;
                 self.grabbed_keyboard = false;
                 Ok(())
             }
@@ -328,9 +395,16 @@ impl Backend for X11 {
 
     fn dispatch(&mut self) -> Result<Vec<Input>, String> {
         let mut out = Vec::new();
-        while let Some(event) = self.conn.poll_for_event().map_err(|e| err("read events")(e.to_string()))? {
+        while let Some(event) = self
+            .conn
+            .poll_for_event()
+            .map_err(|e| err("read events")(e.to_string()))?
+        {
             match event {
-                Event::KeyPress(k) if k.event == self.root && self.hotkey.as_ref().is_some_and(|h| h.0 == k.detail) => {
+                Event::KeyPress(k)
+                    if k.event == self.root
+                        && self.hotkey.as_ref().is_some_and(|h| h.0 == k.detail) =>
+                {
                     out.push(Input::Hotkey)
                 }
                 Event::KeyPress(k) => {
@@ -338,9 +412,10 @@ impl Backend for X11 {
                         out.push(Input::Key(key));
                     }
                 }
-                Event::ButtonPress(b) if b.detail == 1 => {
-                    out.push(Input::Press { x: b.event_x as f64, y: b.event_y as f64 })
-                }
+                Event::ButtonPress(b) if b.detail == 1 => out.push(Input::Press {
+                    x: b.event_x as f64,
+                    y: b.event_y as f64,
+                }),
                 Event::Error(e) => return Err(format!("X11 error: {e:?}")),
                 _ => {}
             }
@@ -350,12 +425,17 @@ impl Backend for X11 {
 
     fn show(&mut self, keyboard: Keyboard) -> Result<(), String> {
         if !self.mapped {
-            self.conn.map_window(self.win).map_err(|e| err("map")(e.to_string()))?;
+            self.conn
+                .map_window(self.win)
+                .map_err(|e| err("map")(e.to_string()))?;
             self.grab_escape(true)?;
             self.mapped = true;
         }
         self.conn
-            .configure_window(self.win, &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE))
+            .configure_window(
+                self.win,
+                &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE),
+            )
             .map_err(|e| err("raise")(e.to_string()))?;
         self.set_keyboard(Some(keyboard))?;
         self.flush()
@@ -365,7 +445,9 @@ impl Backend for X11 {
         self.set_keyboard(None)?;
         if self.mapped {
             self.grab_escape(false)?;
-            self.conn.unmap_window(self.win).map_err(|e| err("unmap")(e.to_string()))?;
+            self.conn
+                .unmap_window(self.win)
+                .map_err(|e| err("unmap")(e.to_string()))?;
             self.mapped = false;
         }
         self.sync()?;
@@ -416,15 +498,37 @@ impl Backend for X11 {
     fn capture(&mut self) -> Result<Pixmap, String> {
         let reply = self
             .conn
-            .get_image(ImageFormat::Z_PIXMAP, self.root, 0, 0, self.width as u16, self.height as u16, !0)
+            .get_image(
+                ImageFormat::Z_PIXMAP,
+                self.root,
+                0,
+                0,
+                self.width as u16,
+                self.height as u16,
+                !0,
+            )
             .map_err(|e| err("capture")(e.to_string()))?
             .reply()
             .map_err(|e| err("capture (GetImage on the root window)")(format!("{e:?}")))?;
-        let bpp = self.conn.setup().pixmap_formats.iter().find(|f| f.depth == reply.depth).map(|f| f.bits_per_pixel);
+        let bpp = self
+            .conn
+            .setup()
+            .pixmap_formats
+            .iter()
+            .find(|f| f.depth == reply.depth)
+            .map(|f| f.bits_per_pixel);
         if bpp != Some(32) {
-            return Err(format!("X11: capture: root depth {} at {bpp:?} bpp is not supported (need 24/32-bit)", reply.depth));
+            return Err(format!(
+                "X11: capture: root depth {} at {bpp:?} bpp is not supported (need 24/32-bit)",
+                reply.depth
+            ));
         }
-        bgrx_to_pixmap(&reply.data, self.width, self.height, self.width as usize * 4)
+        bgrx_to_pixmap(
+            &reply.data,
+            self.width,
+            self.height,
+            self.width as usize * 4,
+        )
     }
 }
 
@@ -434,8 +538,20 @@ mod tests {
 
     #[test]
     fn hotkeys_parse() {
-        assert_eq!(Hotkey::parse("Super+slash"), Ok(Hotkey { mods: ModMask::M4, keysym: 0x2f }));
-        assert_eq!(Hotkey::parse("Ctrl+Alt+F2").unwrap(), Hotkey { mods: ModMask::CONTROL | ModMask::M1, keysym: 0xffbf });
+        assert_eq!(
+            Hotkey::parse("Super+slash"),
+            Ok(Hotkey {
+                mods: ModMask::M4,
+                keysym: 0x2f
+            })
+        );
+        assert_eq!(
+            Hotkey::parse("Ctrl+Alt+F2").unwrap(),
+            Hotkey {
+                mods: ModMask::CONTROL | ModMask::M1,
+                keysym: 0xffbf
+            }
+        );
         assert_eq!(Hotkey::parse("Super+a").unwrap().keysym, 'a' as u32);
         assert!(Hotkey::parse("Hyper+slash").is_err());
         assert!(Hotkey::parse("Super+Banana").is_err());
@@ -448,6 +564,10 @@ mod tests {
         assert_eq!(key_of('Q' as u32), Some(Key::Char('Q')));
         assert_eq!(key_of(0xe9), Some(Key::Char('é')));
         assert_eq!(key_of(0x0100_20ac), Some(Key::Char('€')));
-        assert_eq!(key_of(0xffe1), None, "Shift alone is not a key for the prompt");
+        assert_eq!(
+            key_of(0xffe1),
+            None,
+            "Shift alone is not a key for the prompt"
+        );
     }
 }

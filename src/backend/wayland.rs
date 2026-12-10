@@ -35,8 +35,8 @@ use wayland_protocols_wlr::screencopy::v1::client::{
     zwlr_screencopy_manager_v1::ZwlrScreencopyManagerV1,
 };
 use xkbcommon_dl::{
-    xkb_context, xkb_context_flags, xkb_keymap_compile_flags, xkb_keymap_format, xkb_state, xkbcommon_option,
-    XkbCommon,
+    xkb_context, xkb_context_flags, xkb_keymap_compile_flags, xkb_keymap_format, xkb_state,
+    xkbcommon_option, XkbCommon,
 };
 
 use super::{bgrx_to_pixmap, clamp_damage, rgba_to_bgra, rgbx_to_pixmap, Backend, Input, Trigger};
@@ -58,12 +58,26 @@ struct ShmFile {
 
 impl ShmFile {
     fn new(len: usize) -> Result<ShmFile, String> {
-        let fd = memfd_create("weaver-overlay", MemfdFlags::CLOEXEC).map_err(|e| err("memfd")(e.to_string()))?;
+        let fd = memfd_create("weaver-overlay", MemfdFlags::CLOEXEC)
+            .map_err(|e| err("memfd")(e.to_string()))?;
         ftruncate(&fd, len as u64).map_err(|e| err("size shm")(e.to_string()))?;
         // SAFETY: a fresh shared mapping of a file we own and just sized.
-        let ptr = unsafe { mmap(null_mut(), len, ProtFlags::READ | ProtFlags::WRITE, MapFlags::SHARED, &fd, 0) }
-            .map_err(|e| err("mmap shm")(e.to_string()))?;
-        Ok(ShmFile { fd, ptr: ptr.cast(), len })
+        let ptr = unsafe {
+            mmap(
+                null_mut(),
+                len,
+                ProtFlags::READ | ProtFlags::WRITE,
+                MapFlags::SHARED,
+                &fd,
+                0,
+            )
+        }
+        .map_err(|e| err("mmap shm")(e.to_string()))?;
+        Ok(ShmFile {
+            fd,
+            ptr: ptr.cast(),
+            len,
+        })
     }
 
     fn bytes(&mut self) -> &mut [u8] {
@@ -88,14 +102,19 @@ struct Xkb {
 
 impl Xkb {
     fn new() -> Result<Xkb, String> {
-        let lib = xkbcommon_option()
-            .ok_or("Wayland: libxkbcommon.so.0 is not installed, so the prompt can't read the keyboard")?;
+        let lib = xkbcommon_option().ok_or(
+            "Wayland: libxkbcommon.so.0 is not installed, so the prompt can't read the keyboard",
+        )?;
         // SAFETY: plain constructor; checked for null.
         let ctx = unsafe { (lib.xkb_context_new)(xkb_context_flags::XKB_CONTEXT_NO_FLAGS) };
         if ctx.is_null() {
             return Err("Wayland: xkb_context_new failed".into());
         }
-        Ok(Xkb { lib, ctx, state: null_mut() })
+        Ok(Xkb {
+            lib,
+            ctx,
+            state: null_mut(),
+        })
     }
 
     fn set_keymap(&mut self, fd: OwnedFd, size: usize) -> Result<(), String> {
@@ -130,7 +149,11 @@ impl Xkb {
     fn modifiers(&mut self, depressed: u32, latched: u32, locked: u32, group: u32) {
         if !self.state.is_null() {
             // SAFETY: state is valid while non-null.
-            unsafe { (self.lib.xkb_state_update_mask)(self.state, depressed, latched, locked, 0, 0, group) };
+            unsafe {
+                (self.lib.xkb_state_update_mask)(
+                    self.state, depressed, latched, locked, 0, 0, group,
+                )
+            };
         }
     }
 
@@ -150,7 +173,9 @@ impl Xkb {
             0xff1b => Some(Key::Escape),
             0xff0d | 0xff8d => Some(Key::Enter),
             0xff08 => Some(Key::Backspace),
-            _ => char::from_u32(ch).filter(|c| !c.is_control()).map(Key::Char),
+            _ => char::from_u32(ch)
+                .filter(|c| !c.is_control())
+                .map(Key::Char),
         }
     }
 }
@@ -211,12 +236,19 @@ pub struct Wayland {
     next: usize,
 }
 
-fn bind<I>(globals: &GlobalList, qh: &QueueHandle<St>, v: std::ops::RangeInclusive<u32>, what: &str) -> Result<I, String>
+fn bind<I>(
+    globals: &GlobalList,
+    qh: &QueueHandle<St>,
+    v: std::ops::RangeInclusive<u32>,
+    what: &str,
+) -> Result<I, String>
 where
     I: wayland_client::Proxy + 'static,
     St: Dispatch<I, ()>,
 {
-    globals.bind::<I, St, ()>(qh, v, ()).map_err(|e| format!("Wayland: the compositor has no {what}: {e}"))
+    globals
+        .bind::<I, St, ()>(qh, v, ())
+        .map_err(|e| format!("Wayland: the compositor has no {what}: {e}"))
 }
 
 impl Wayland {
@@ -224,9 +256,13 @@ impl Wayland {
     /// `external_capture`, wlr-screencopy is required too.
     pub fn open(external_capture: bool) -> Result<Wayland, String> {
         let conn = Connection::connect_to_env().map_err(|e| {
-            format!("Wayland: cannot connect to WAYLAND_DISPLAY={:?}: {e}", std::env::var("WAYLAND_DISPLAY").ok())
+            format!(
+                "Wayland: cannot connect to WAYLAND_DISPLAY={:?}: {e}",
+                std::env::var("WAYLAND_DISPLAY").ok()
+            )
         })?;
-        let (globals, queue) = registry_queue_init::<St>(&conn).map_err(|e| err("registry")(e.to_string()))?;
+        let (globals, queue) =
+            registry_queue_init::<St>(&conn).map_err(|e| err("registry")(e.to_string()))?;
         let qh = queue.handle();
         let layer_shell: ZwlrLayerShellV1 = globals.bind(&qh, 1..=4, ()).map_err(|_| {
             "Wayland: this compositor has no wlr-layer-shell (GNOME/Mutter doesn't implement it), so the overlay \
@@ -254,7 +290,11 @@ impl Wayland {
             copy: Copy::default(),
             keyboard_error: None,
         };
-        let poll_fd = conn.backend().poll_fd().try_clone_to_owned().map_err(|e| err("dup fd")(e.to_string()))?;
+        let poll_fd = conn
+            .backend()
+            .poll_fd()
+            .try_clone_to_owned()
+            .map_err(|e| err("dup fd")(e.to_string()))?;
         let mut w = Wayland {
             poll_fd,
             conn,
@@ -283,7 +323,9 @@ impl Wayland {
     }
 
     fn roundtrip(&mut self) -> Result<(), String> {
-        self.queue.roundtrip(&mut self.st).map_err(|e| err("roundtrip")(e.to_string()))?;
+        self.queue
+            .roundtrip(&mut self.st)
+            .map_err(|e| err("roundtrip")(e.to_string()))?;
         if let Some(e) = self.st.keyboard_error.take() {
             return Err(e);
         }
@@ -323,9 +365,13 @@ impl Wayland {
         self.surface = Some((surface, layer));
         self.keyboard = keyboard;
         while self.st.configured.is_none() {
-            self.queue.blocking_dispatch(&mut self.st).map_err(|e| err("wait for configure")(e.to_string()))?;
+            self.queue
+                .blocking_dispatch(&mut self.st)
+                .map_err(|e| err("wait for configure")(e.to_string()))?;
             if self.st.closed {
-                return Err("Wayland: the compositor closed the overlay surface before showing it".into());
+                return Err(
+                    "Wayland: the compositor closed the overlay surface before showing it".into(),
+                );
             }
         }
         let (w, h) = self.st.configured.expect("loop waits for it");
@@ -357,7 +403,9 @@ impl Wayland {
         let stride = self.width as i32 * 4;
         let one = stride as usize * self.height as usize;
         let file = ShmFile::new(one * 2)?;
-        let pool = self.shm.create_pool(file.fd.as_fd(), (one * 2) as i32, &self.qh, ());
+        let pool = self
+            .shm
+            .create_pool(file.fd.as_fd(), (one * 2) as i32, &self.qh, ());
         let mk = |i: usize| {
             pool.create_buffer(
                 (one * i) as i32,
@@ -375,12 +423,17 @@ impl Wayland {
     }
 
     fn screencopy(&mut self) -> Result<Pixmap, String> {
-        let manager = self.screencopy.as_ref().ok_or("Wayland: no wlr-screencopy")?;
+        let manager = self
+            .screencopy
+            .as_ref()
+            .ok_or("Wayland: no wlr-screencopy")?;
         self.st.copy = Copy::default();
         let frame = manager.capture_output(0, &self.output, &self.qh, ());
         let v3 = manager.version() >= 3;
         loop {
-            self.queue.blocking_dispatch(&mut self.st).map_err(|e| err("screencopy")(e.to_string()))?;
+            self.queue
+                .blocking_dispatch(&mut self.st)
+                .map_err(|e| err("screencopy")(e.to_string()))?;
             let c = &self.st.copy;
             if c.failed {
                 frame.destroy();
@@ -404,15 +457,27 @@ impl Wayland {
         };
         let size = stride as usize * h as usize;
         let mut file = ShmFile::new(size)?;
-        let pool = self.shm.create_pool(file.fd.as_fd(), size as i32, &self.qh, ());
+        let pool = self
+            .shm
+            .create_pool(file.fd.as_fd(), size as i32, &self.qh, ());
         let fmt = match format {
             WEnum::Value(f) => f,
             WEnum::Unknown(_) => unreachable!("checked above"),
         };
-        let buffer = pool.create_buffer(0, w as i32, h as i32, stride as i32, fmt, &self.qh, usize::MAX);
+        let buffer = pool.create_buffer(
+            0,
+            w as i32,
+            h as i32,
+            stride as i32,
+            fmt,
+            &self.qh,
+            usize::MAX,
+        );
         frame.copy(&buffer);
         while !self.st.copy.ready && !self.st.copy.failed {
-            self.queue.blocking_dispatch(&mut self.st).map_err(|e| err("screencopy")(e.to_string()))?;
+            self.queue
+                .blocking_dispatch(&mut self.st)
+                .map_err(|e| err("screencopy")(e.to_string()))?;
         }
         frame.destroy();
         buffer.destroy();
@@ -442,15 +507,29 @@ fn flip(src: &Pixmap) -> Pixmap {
     let row = src.width() as usize * 4;
     let h = src.height() as usize;
     for y in 0..h {
-        out.data_mut()[y * row..(y + 1) * row].copy_from_slice(&src.data()[(h - 1 - y) * row..(h - y) * row]);
+        out.data_mut()[y * row..(y + 1) * row]
+            .copy_from_slice(&src.data()[(h - 1 - y) * row..(h - y) * row]);
     }
     out
 }
 
 fn scale_to(src: &Pixmap, w: u32, h: u32) -> Result<Pixmap, String> {
     let mut out = Pixmap::new(w, h).ok_or("zero-sized screen")?;
-    let t = Transform::from_scale(w as f32 / src.width() as f32, h as f32 / src.height() as f32);
-    out.draw_pixmap(0, 0, src.as_ref(), &PixmapPaint { quality: FilterQuality::Bilinear, ..Default::default() }, t, None);
+    let t = Transform::from_scale(
+        w as f32 / src.width() as f32,
+        h as f32 / src.height() as f32,
+    );
+    out.draw_pixmap(
+        0,
+        0,
+        src.as_ref(),
+        &PixmapPaint {
+            quality: FilterQuality::Bilinear,
+            ..Default::default()
+        },
+        t,
+        None,
+    );
     Ok(out)
 }
 
@@ -479,11 +558,14 @@ impl Backend for Wayland {
         if let Some(guard) = self.queue.prepare_read() {
             match guard.read() {
                 Ok(_) => {}
-                Err(wayland_client::backend::WaylandError::Io(e)) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(wayland_client::backend::WaylandError::Io(e))
+                    if e.kind() == std::io::ErrorKind::WouldBlock => {}
                 Err(e) => return Err(err("read events")(e.to_string())),
             }
         }
-        self.queue.dispatch_pending(&mut self.st).map_err(|e| err("dispatch")(e.to_string()))?;
+        self.queue
+            .dispatch_pending(&mut self.st)
+            .map_err(|e| err("dispatch")(e.to_string()))?;
         if let Some(e) = self.st.keyboard_error.take() {
             return Err(e);
         }
@@ -497,7 +579,10 @@ impl Backend for Wayland {
         match &self.surface {
             None => self.map(keyboard)?,
             Some((surface, layer)) if keyboard != self.keyboard => {
-                layer.set_keyboard_interactivity(Self::interactivity(keyboard, self.layer_shell.version()));
+                layer.set_keyboard_interactivity(Self::interactivity(
+                    keyboard,
+                    self.layer_shell.version(),
+                ));
                 surface.commit();
                 self.keyboard = keyboard;
             }
@@ -520,7 +605,13 @@ impl Backend for Wayland {
             return Ok(());
         }
         if (frame.width(), frame.height()) != (self.width, self.height) {
-            return Err(format!("frame is {}x{}, screen is {}x{}", frame.width(), frame.height(), self.width, self.height));
+            return Err(format!(
+                "frame is {}x{}, screen is {}x{}",
+                frame.width(),
+                frame.height(),
+                self.width,
+                self.height
+            ));
         }
         self.ensure_buffers()?;
         let i = self.next;
@@ -557,7 +648,15 @@ impl Backend for Wayland {
 }
 
 impl Dispatch<WlRegistry, GlobalListContents> for St {
-    fn event(_: &mut Self, _: &WlRegistry, _: wayland_client::protocol::wl_registry::Event, _: &GlobalListContents, _: &Connection, _: &QueueHandle<Self>) {}
+    fn event(
+        _: &mut Self,
+        _: &WlRegistry,
+        _: wayland_client::protocol::wl_registry::Event,
+        _: &GlobalListContents,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
 }
 
 delegate_noop!(St: ignore WlCompositor);
@@ -570,7 +669,14 @@ delegate_noop!(St: ignore ZwlrLayerShellV1);
 delegate_noop!(St: ignore ZwlrScreencopyManagerV1);
 
 impl Dispatch<WlBuffer, usize> for St {
-    fn event(st: &mut Self, _: &WlBuffer, event: wl_buffer::Event, i: &usize, _: &Connection, _: &QueueHandle<Self>) {
+    fn event(
+        st: &mut Self,
+        _: &WlBuffer,
+        event: wl_buffer::Event,
+        i: &usize,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
         if let (wl_buffer::Event::Release, Some(b)) = (event, st.busy.get_mut(*i)) {
             *b = false;
         }
@@ -578,9 +684,20 @@ impl Dispatch<WlBuffer, usize> for St {
 }
 
 impl Dispatch<ZwlrLayerSurfaceV1, ()> for St {
-    fn event(st: &mut Self, layer: &ZwlrLayerSurfaceV1, event: zwlr_layer_surface_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+    fn event(
+        st: &mut Self,
+        layer: &ZwlrLayerSurfaceV1,
+        event: zwlr_layer_surface_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
         match event {
-            zwlr_layer_surface_v1::Event::Configure { serial, width, height } => {
+            zwlr_layer_surface_v1::Event::Configure {
+                serial,
+                width,
+                height,
+            } => {
                 layer.ack_configure(serial);
                 st.configured = Some((width, height));
             }
@@ -591,12 +708,27 @@ impl Dispatch<ZwlrLayerSurfaceV1, ()> for St {
 }
 
 impl Dispatch<ZwlrScreencopyFrameV1, ()> for St {
-    fn event(st: &mut Self, _: &ZwlrScreencopyFrameV1, event: zwlr_screencopy_frame_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+    fn event(
+        st: &mut Self,
+        _: &ZwlrScreencopyFrameV1,
+        event: zwlr_screencopy_frame_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
         use zwlr_screencopy_frame_v1::Event as E;
         match event {
-            E::Buffer { format, width, height, stride } => {
+            E::Buffer {
+                format,
+                width,
+                height,
+                stride,
+            } => {
                 // v3 may offer several formats; take XRGB/ARGB if it is among them.
-                let preferred = matches!(format, WEnum::Value(wl_shm::Format::Xrgb8888 | wl_shm::Format::Argb8888));
+                let preferred = matches!(
+                    format,
+                    WEnum::Value(wl_shm::Format::Xrgb8888 | wl_shm::Format::Argb8888)
+                );
                 if st.copy.shm.is_none() || preferred {
                     st.copy.shm = Some((format, width, height, stride));
                 }
@@ -613,8 +745,18 @@ impl Dispatch<ZwlrScreencopyFrameV1, ()> for St {
 }
 
 impl Dispatch<WlSeat, ()> for St {
-    fn event(_: &mut Self, seat: &WlSeat, event: wl_seat::Event, _: &(), _: &Connection, qh: &QueueHandle<Self>) {
-        if let wl_seat::Event::Capabilities { capabilities: WEnum::Value(caps) } = event {
+    fn event(
+        _: &mut Self,
+        seat: &WlSeat,
+        event: wl_seat::Event,
+        _: &(),
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        if let wl_seat::Event::Capabilities {
+            capabilities: WEnum::Value(caps),
+        } = event
+        {
             if caps.contains(wl_seat::Capability::Pointer) {
                 seat.get_pointer(qh, ());
             }
@@ -626,31 +768,71 @@ impl Dispatch<WlSeat, ()> for St {
 }
 
 impl Dispatch<WlPointer, ()> for St {
-    fn event(st: &mut Self, _: &WlPointer, event: wl_pointer::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+    fn event(
+        st: &mut Self,
+        _: &WlPointer,
+        event: wl_pointer::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
         match event {
-            wl_pointer::Event::Enter { surface_x, surface_y, .. } | wl_pointer::Event::Motion { surface_x, surface_y, .. } => {
-                st.pointer = (surface_x, surface_y)
+            wl_pointer::Event::Enter {
+                surface_x,
+                surface_y,
+                ..
             }
-            wl_pointer::Event::Button { button: BTN_LEFT, state: WEnum::Value(wl_pointer::ButtonState::Pressed), .. } => {
-                st.input.push(Input::Press { x: st.pointer.0, y: st.pointer.1 })
-            }
+            | wl_pointer::Event::Motion {
+                surface_x,
+                surface_y,
+                ..
+            } => st.pointer = (surface_x, surface_y),
+            wl_pointer::Event::Button {
+                button: BTN_LEFT,
+                state: WEnum::Value(wl_pointer::ButtonState::Pressed),
+                ..
+            } => st.input.push(Input::Press {
+                x: st.pointer.0,
+                y: st.pointer.1,
+            }),
             _ => {}
         }
     }
 }
 
 impl Dispatch<WlKeyboard, ()> for St {
-    fn event(st: &mut Self, _: &WlKeyboard, event: wl_keyboard::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+    fn event(
+        st: &mut Self,
+        _: &WlKeyboard,
+        event: wl_keyboard::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
         match event {
-            wl_keyboard::Event::Keymap { format: WEnum::Value(wl_keyboard::KeymapFormat::XkbV1), fd, size } => {
+            wl_keyboard::Event::Keymap {
+                format: WEnum::Value(wl_keyboard::KeymapFormat::XkbV1),
+                fd,
+                size,
+            } => {
                 if let Err(e) = st.xkb.set_keymap(fd, size as usize) {
                     st.keyboard_error = Some(e);
                 }
             }
-            wl_keyboard::Event::Modifiers { mods_depressed, mods_latched, mods_locked, group, .. } => {
-                st.xkb.modifiers(mods_depressed, mods_latched, mods_locked, group)
-            }
-            wl_keyboard::Event::Key { key, state: WEnum::Value(wl_keyboard::KeyState::Pressed), .. } => {
+            wl_keyboard::Event::Modifiers {
+                mods_depressed,
+                mods_latched,
+                mods_locked,
+                group,
+                ..
+            } => st
+                .xkb
+                .modifiers(mods_depressed, mods_latched, mods_locked, group),
+            wl_keyboard::Event::Key {
+                key,
+                state: WEnum::Value(wl_keyboard::KeyState::Pressed),
+                ..
+            } => {
                 if let Some(k) = st.xkb.key(key) {
                     st.input.push(Input::Key(k));
                 }

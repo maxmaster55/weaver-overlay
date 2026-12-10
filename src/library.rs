@@ -115,7 +115,11 @@ pub fn is_anchor(name: &str) -> bool {
 
 /// Every signature, one per line, for the system prompt.
 pub fn signatures() -> String {
-    COMPONENTS.iter().map(|c| c.signature).collect::<Vec<_>>().join("\n")
+    COMPONENTS
+        .iter()
+        .map(|c| c.signature)
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 #[cfg(test)]

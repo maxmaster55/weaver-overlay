@@ -36,7 +36,10 @@ fn progress_spring() -> SpringConfig {
 
 /// Rasterise `svg` into `target` at `(x, y)`.
 pub fn paint_svg(svg: &str, target: &mut Pixmap, x: f32, y: f32) -> Result<(), String> {
-    let resolvers = usvg::Resolvers { font: fonts()?.resolver(), ..usvg::Resolvers::default() };
+    let resolvers = usvg::Resolvers {
+        font: fonts()?.resolver(),
+        ..usvg::Resolvers::default()
+    };
     let tree = usvg::Tree::from_str(svg, &usvg::Options::default(), &resolvers)
         .map_err(|e| format!("the overlay produced invalid SVG: {e}"))?;
     resvg::render(&tree, Transform::from_translate(x, y), &mut target.as_mut());
@@ -48,9 +51,14 @@ pub fn paint_svg(svg: &str, target: &mut Pixmap, x: f32, y: f32) -> Result<(), S
 pub enum Card {
     None,
     /// The question box.
-    Prompt { input: String, question: Option<String> },
+    Prompt {
+        input: String,
+        question: Option<String>,
+    },
     /// Waiting for the first token.
-    Thinking { question: String },
+    Thinking {
+        question: String,
+    },
     /// A reply (streaming or complete), as an OpenUI tree.
     Reply(Box<Element>),
     Error(String),
@@ -67,24 +75,45 @@ impl Card {
                 None => h,
             }
         };
-        let hint = |t: &str| Element::new("TextContent", "hint").prop("text", t).prop("size", "small");
+        let hint = |t: &str| {
+            Element::new("TextContent", "hint")
+                .prop("text", t)
+                .prop("size", "small")
+        };
         match self {
             Card::None => None,
             Card::Reply(root) => Some((**root).clone()),
             Card::Prompt { input, question } => Some(card(vec![
-                header("Ask about your screen", question.as_deref().map(|q| format!("Follow-up to: {q}")).as_deref()),
+                header(
+                    "Ask about your screen",
+                    question
+                        .as_deref()
+                        .map(|q| format!("Follow-up to: {q}"))
+                        .as_deref(),
+                ),
                 Element::new("Input", "prompt")
                     .prop("name", "question")
                     .prop("placeholder", "Where do I change the display scale?")
-                    .prop("value", if input.is_empty() { String::new() } else { format!("{input}▏") }),
+                    .prop(
+                        "value",
+                        if input.is_empty() {
+                            String::new()
+                        } else {
+                            format!("{input}▏")
+                        },
+                    ),
                 hint("Enter to ask · Esc to close"),
             ])),
-            Card::Thinking { question } => {
-                Some(card(vec![header(question, None), hint("Looking at your screen…")]))
-            }
+            Card::Thinking { question } => Some(card(vec![
+                header(question, None),
+                hint("Looking at your screen…"),
+            ])),
             Card::Error(message) => Some(card(vec![
                 header("weaver-overlay", None),
-                Element::new("Callout", "err").prop("variant", "error").prop("title", "Something went wrong").prop("description", message.as_str()),
+                Element::new("Callout", "err")
+                    .prop("variant", "error")
+                    .prop("title", "Something went wrong")
+                    .prop("description", message.as_str()),
                 hint("Esc to close"),
             ])),
         }
@@ -227,7 +256,11 @@ impl View {
     fn place_card(&self) -> (f64, f64) {
         let (sw, sh) = (self.width as f64, self.height as f64);
         let h = self.card_h.target();
-        let bounds = self.anchors.iter().map(|d| d.anchor.bounds()).reduce(|a, b| a.union(&b));
+        let bounds = self
+            .anchors
+            .iter()
+            .map(|d| d.anchor.bounds())
+            .reduce(|a, b| a.union(&b));
         let Some(b) = bounds else {
             // Nothing to point at: centred, a third of the way down, like a
             // launcher.
@@ -271,16 +304,20 @@ impl View {
 
     /// Press the panel at screen point `(x, y)`.
     pub fn press_at(&self, x: f64, y: f64) -> Result<Press, String> {
-        let (Some(card), Some(panel)) = (self.card_rect().filter(|r| r.contains(x, y)), &self.panel) else {
+        let (Some(card), Some(panel)) =
+            (self.card_rect().filter(|r| r.contains(x, y)), &self.panel)
+        else {
             return Ok(Press::Outside);
         };
         match panel.hit(x - card.x, y - card.y) {
             None => Ok(Press::Card),
-            Some(Action::Send(m)) if m.is_empty() => Err("that button's message hasn't arrived yet".into()),
-            Some(Action::Send(m)) => Ok(Press::ToAssistant(m.clone())),
-            Some(Action::Unsupported(names)) => {
-                Err(format!("the button runs `{names}`; the overlay only runs @ToAssistant"))
+            Some(Action::Send(m)) if m.is_empty() => {
+                Err("that button's message hasn't arrived yet".into())
             }
+            Some(Action::Send(m)) => Ok(Press::ToAssistant(m.clone())),
+            Some(Action::Unsupported(names)) => Err(format!(
+                "the button runs `{names}`; the overlay only runs @ToAssistant"
+            )),
         }
     }
 
@@ -304,7 +341,10 @@ impl View {
         }
         if let (Some(rect), Some(panel)) = (self.card_rect(), &self.panel) {
             let alpha = self.card_alpha.value().clamp(0.0, 1.0) as f32;
-            let (w, h) = ((rect.w + 2.0 * MARGIN).ceil() as u32, (rect.h + 2.0 * MARGIN).ceil() as u32);
+            let (w, h) = (
+                (rect.w + 2.0 * MARGIN).ceil() as u32,
+                (rect.h + 2.0 * MARGIN).ceil() as u32,
+            );
             let mut card = Pixmap::new(w, h).expect("panel is non-empty");
             paint_svg(&panel.svg(rect.h), &mut card, 0.0, 0.0)?;
             // Rises 8px into place as it fades in.
@@ -313,7 +353,10 @@ impl View {
                 (rect.x - MARGIN) as i32,
                 (rect.y - MARGIN + rise as f64) as i32,
                 card.as_ref(),
-                &PixmapPaint { opacity: alpha, ..PixmapPaint::default() },
+                &PixmapPaint {
+                    opacity: alpha,
+                    ..PixmapPaint::default()
+                },
                 Transform::identity(),
                 None,
             );
@@ -322,7 +365,11 @@ impl View {
             0,
             0,
             layer.as_ref(),
-            &PixmapPaint { opacity, quality: FilterQuality::Nearest, ..PixmapPaint::default() },
+            &PixmapPaint {
+                opacity,
+                quality: FilterQuality::Nearest,
+                ..PixmapPaint::default()
+            },
             Transform::identity(),
             None,
         );
@@ -332,7 +379,11 @@ impl View {
     /// The anchors as one SVG over the whole screen, in OpenUI's tokens: the
     /// accent for what is pointed at, the panel surface for captions.
     fn anchor_svg(&self) -> Result<String, String> {
-        let visible: Vec<_> = self.anchors.iter().filter(|d| d.progress.value() > 0.001).collect();
+        let visible: Vec<_> = self
+            .anchors
+            .iter()
+            .filter(|d| d.progress.value() > 0.001)
+            .collect();
         if visible.is_empty() {
             return Ok(String::new());
         }
@@ -358,7 +409,11 @@ impl View {
                     let _ = write!(
                         s,
                         r#"<rect x="{:.1}" y="{:.1}" width="{:.1}" height="{:.1}" rx="10" fill="{accent}" fill-opacity="{:.3}" stroke="{accent}" stroke-width="2" stroke-opacity="{p:.3}"/>"#,
-                        r.x, r.y, r.w, r.h, 0.08 * p,
+                        r.x,
+                        r.y,
+                        r.w,
+                        r.h,
+                        0.08 * p,
                     );
                     if let Some(label) = label {
                         let w = label_w(label, 14.0) + 20.0;
@@ -442,7 +497,14 @@ mod tests {
     #[test]
     fn prompt_card_is_centred_and_is_the_only_input() {
         let mut v = View::new(1280, 720);
-        v.set(Card::Prompt { input: "hi".into(), question: None }, vec![]).unwrap();
+        v.set(
+            Card::Prompt {
+                input: "hi".into(),
+                question: None,
+            },
+            vec![],
+        )
+        .unwrap();
         v.settle();
         let r = v.card_rect().unwrap();
         assert!((r.x + r.w / 2.0 - 640.0).abs() < 1.0, "{r:?}");
@@ -457,12 +519,23 @@ mod tests {
         let mut v = View::new(1920, 1080);
         let hl = Anchor {
             id: "h".into(),
-            shape: AnchorShape::Highlight { rect: Rect { x: 100.0, y: 300.0, w: 200.0, h: 50.0 }, label: None },
+            shape: AnchorShape::Highlight {
+                rect: Rect {
+                    x: 100.0,
+                    y: 300.0,
+                    w: 200.0,
+                    h: 50.0,
+                },
+                label: None,
+            },
         };
         v.set(Card::Error("x".into()), vec![hl]).unwrap();
         v.settle();
         let card = v.card_rect().unwrap();
-        assert!(card.x >= 300.0, "card should be right of the highlight: {card:?}");
+        assert!(
+            card.x >= 300.0,
+            "card should be right of the highlight: {card:?}"
+        );
         let f = v.frame().unwrap();
         // The highlight's stroke is drawn…
         assert!(alpha_at(&f, 100 - 4, 325) > 0);
@@ -475,18 +548,35 @@ mod tests {
         let mut v = View::new(800, 600);
         let step = |id: &str, n| Anchor {
             id: id.into(),
-            shape: AnchorShape::Step { n, at: Point { x: 100.0, y: 100.0 * n as f64 }, text: "t".into() },
+            shape: AnchorShape::Step {
+                n,
+                at: Point {
+                    x: 100.0,
+                    y: 100.0 * n as f64,
+                },
+                text: "t".into(),
+            },
         };
         v.set(Card::None, vec![step("a", 1), step("b", 2)]).unwrap();
         v.advance(0.1);
         assert!(v.anchors[0].progress.value() > 0.0);
-        assert_eq!(v.anchors[1].progress.value(), 0.0, "second step waits its turn");
+        assert_eq!(
+            v.anchors[1].progress.value(),
+            0.0,
+            "second step waits its turn"
+        );
         let mut t = 0.1;
         while v.advance(1.0 / 60.0) {
             t += 1.0 / 60.0;
-            assert!(v.anchors.iter().all(|d| d.progress.value() <= 1.0 + 1e-6), "progress overshot");
+            assert!(
+                v.anchors.iter().all(|d| d.progress.value() <= 1.0 + 1e-6),
+                "progress overshot"
+            );
         }
-        assert!(v.anchors.iter().all(|d| (d.progress.value() - 1.0).abs() < 0.01));
+        assert!(v
+            .anchors
+            .iter()
+            .all(|d| (d.progress.value() - 1.0).abs() < 0.01));
         assert!((0.6..2.0).contains(&t), "progress took {t}s");
     }
 
@@ -521,7 +611,10 @@ mod tests {
         let hit = (0..card.h as i32)
             .map(|dy| v.press_at(card.x + 30.0, card.y + dy as f64).unwrap())
             .find(|p| *p != Press::Card);
-        assert_eq!(hit, Some(Press::ToAssistant("show me the next step".into())));
+        assert_eq!(
+            hit,
+            Some(Press::ToAssistant("show me the next step".into()))
+        );
         assert_eq!(v.press_at(1.0, 1.0).unwrap(), Press::Outside);
     }
 }

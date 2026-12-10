@@ -3,7 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
-use resvg::tiny_skia::{Pixmap, PixmapPaint, Transform};
+use resvg::tiny_skia::Pixmap;
 
 use crate::source::UiSource;
 use crate::view::{Card, View};
@@ -28,7 +28,8 @@ pub fn load_png(path: &Path) -> Result<Pixmap, String> {
 /// Render every frame; returns how many were written.
 pub fn render(opts: &RenderOptions) -> Result<usize, String> {
     let shot = load_png(&opts.screenshot)?;
-    let reply = std::fs::read_to_string(&opts.reply).map_err(|e| format!("{}: {e}", opts.reply.display()))?;
+    let reply = std::fs::read_to_string(&opts.reply)
+        .map_err(|e| format!("{}: {e}", opts.reply.display()))?;
     let mut source = UiSource::default();
     std::fs::create_dir_all(&opts.out).map_err(|e| format!("{}: {e}", opts.out.display()))?;
 
@@ -39,13 +40,20 @@ pub fn render(opts: &RenderOptions) -> Result<usize, String> {
         let mut frame = shot.clone();
         view.draw(&mut frame)?;
         let path = opts.out.join(format!("frame-{n:04}.png"));
-        frame.save_png(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        frame
+            .save_png(&path)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
         n += 1;
         Ok(())
     };
 
     // The thinking card, as the live overlay shows before the first token.
-    view.set(Card::Thinking { question: opts.question.clone() }, vec![])?;
+    view.set(
+        Card::Thinking {
+            question: opts.question.clone(),
+        },
+        vec![],
+    )?;
     for _ in 0..(opts.fps / 2) {
         view.advance(dt);
         write(&view)?;
@@ -70,14 +78,6 @@ pub fn render(opts: &RenderOptions) -> Result<usize, String> {
         write(&view)?;
     }
     Ok(n)
-}
-
-/// Composite a transparent overlay frame onto a screenshot (used by tests
-/// and by `snap` to show what the overlay drew).
-pub fn composite(base: &Pixmap, overlay: &Pixmap) -> Pixmap {
-    let mut out = base.clone();
-    out.draw_pixmap(0, 0, overlay.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
-    out
 }
 
 #[cfg(test)]
@@ -112,9 +112,17 @@ mod tests {
         assert!(n > 10);
         let last = load_png(&out.join(format!("frame-{:04}.png", n - 1))).unwrap();
         let bg = last.pixel(5, 480).unwrap();
-        assert_eq!((bg.red(), bg.green(), bg.blue()), (40, 60, 90), "untouched screen stays as captured");
+        assert_eq!(
+            (bg.red(), bg.green(), bg.blue()),
+            (40, 60, 90),
+            "untouched screen stays as captured"
+        );
         let hl = last.pixel(40 - 4, 80).unwrap();
-        assert_ne!((hl.red(), hl.green(), hl.blue()), (40, 60, 90), "highlight stroke is drawn");
+        assert_ne!(
+            (hl.red(), hl.green(), hl.blue()),
+            (40, 60, 90),
+            "highlight stroke is drawn"
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

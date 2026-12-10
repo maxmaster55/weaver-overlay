@@ -35,10 +35,20 @@ impl Rect {
     pub fn union(&self, o: &Rect) -> Rect {
         let x = self.x.min(o.x);
         let y = self.y.min(o.y);
-        Rect { x, y, w: self.right().max(o.right()) - x, h: self.bottom().max(o.bottom()) - y }
+        Rect {
+            x,
+            y,
+            w: self.right().max(o.right()) - x,
+            h: self.bottom().max(o.bottom()) - y,
+        }
     }
     pub fn inflate(&self, by: f64) -> Rect {
-        Rect { x: self.x - by, y: self.y - by, w: self.w + 2.0 * by, h: self.h + 2.0 * by }
+        Rect {
+            x: self.x - by,
+            y: self.y - by,
+            w: self.w + 2.0 * by,
+            h: self.h + 2.0 * by,
+        }
     }
     pub fn contains(&self, x: f64, y: f64) -> bool {
         x >= self.x && y >= self.y && x < self.right() && y < self.bottom()
@@ -68,18 +78,33 @@ impl Anchor {
         match &self.shape {
             AnchorShape::Highlight { rect, label } => {
                 let cap = if label.is_some() { 30.0 } else { 0.0 };
-                Rect { x: rect.x, y: rect.y - cap, w: rect.w.max(160.0), h: rect.h + cap }
+                Rect {
+                    x: rect.x,
+                    y: rect.y - cap,
+                    w: rect.w.max(160.0),
+                    h: rect.h + cap,
+                }
             }
             AnchorShape::Arrow { from, to } => {
                 let x = from.x.min(to.x);
                 let y = from.y.min(to.y);
-                Rect { x, y, w: (from.x - to.x).abs(), h: (from.y - to.y).abs() }
+                Rect {
+                    x,
+                    y,
+                    w: (from.x - to.x).abs(),
+                    h: (from.y - to.y).abs(),
+                }
             }
             // The callout may sit on either side of the marker (it flips
             // near the right edge), so cover both.
             AnchorShape::Step { at, text, .. } => {
                 let reach = 22.0 + text.chars().count() as f64 * 8.0 + 24.0;
-                Rect { x: at.x - reach, y: at.y - 16.0, w: 2.0 * reach, h: 32.0 }
+                Rect {
+                    x: at.x - reach,
+                    y: at.y - 16.0,
+                    w: 2.0 * reach,
+                    h: 32.0,
+                }
             }
         }
     }
@@ -87,28 +112,50 @@ impl Anchor {
 
 fn num(el: &Element, key: &str) -> Result<f64, String> {
     el.num(key).ok_or_else(|| {
-        format!("{} `{}`: `{key}` must be a number, got {:?}", el.type_name, el.id, el.props.get(key))
+        format!(
+            "{} `{}`: `{key}` must be a number, got {:?}",
+            el.type_name,
+            el.id,
+            el.props.get(key)
+        )
     })
 }
 
 fn parse(el: &Element) -> Result<Option<Anchor>, String> {
     let shape = match el.type_name.as_str() {
         HIGHLIGHT => AnchorShape::Highlight {
-            rect: Rect { x: num(el, "x")?, y: num(el, "y")?, w: num(el, "w")?, h: num(el, "h")? },
+            rect: Rect {
+                x: num(el, "x")?,
+                y: num(el, "y")?,
+                w: num(el, "w")?,
+                h: num(el, "h")?,
+            },
             label: el.str("label").map(str::to_owned),
         },
         ARROW => AnchorShape::Arrow {
-            from: Point { x: num(el, "fromX")?, y: num(el, "fromY")? },
-            to: Point { x: num(el, "toX")?, y: num(el, "toY")? },
+            from: Point {
+                x: num(el, "fromX")?,
+                y: num(el, "fromY")?,
+            },
+            to: Point {
+                x: num(el, "toX")?,
+                y: num(el, "toY")?,
+            },
         },
         STEP => AnchorShape::Step {
             n: num(el, "n")?.max(0.0) as u32,
-            at: Point { x: num(el, "x")?, y: num(el, "y")? },
+            at: Point {
+                x: num(el, "x")?,
+                y: num(el, "y")?,
+            },
             text: el.str("text").unwrap_or_default().to_owned(),
         },
         _ => return Ok(None),
     };
-    Ok(Some(Anchor { id: el.id.clone(), shape }))
+    Ok(Some(Anchor {
+        id: el.id.clone(),
+        shape,
+    }))
 }
 
 /// Lift the anchors out of `root`. Returns them in tree order, and the panel:
@@ -141,7 +188,10 @@ fn parse_or_skip(el: &Element, strict: bool) -> Result<Option<Anchor>, String> {
 }
 
 fn is_anchor(v: &Value) -> bool {
-    is_element(v) && v.get("typeName").and_then(Value::as_str).is_some_and(library::is_anchor)
+    is_element(v)
+        && v.get("typeName")
+            .and_then(Value::as_str)
+            .is_some_and(library::is_anchor)
 }
 
 fn take(value: &mut Value, path: &str, strict: bool, out: &mut Vec<Anchor>) -> Result<(), String> {
@@ -190,12 +240,14 @@ mod tests {
     }
 
     fn reply() -> Element {
-        el(json!({"type": "element", "typeName": "Card", "statementId": "root", "props": {"children": [
+        el(
+            json!({"type": "element", "typeName": "Card", "statementId": "root", "props": {"children": [
             {"type": "element", "typeName": "Highlight", "statementId": "h1", "props": {"x": 10, "y": 20, "w": 100, "h": 40, "label": "Wi-Fi"}},
             {"type": "element", "typeName": "CardHeader", "statementId": "t", "props": {"title": "Turn on Wi-Fi"}},
             {"type": "element", "typeName": "Stack", "statementId": "col", "props": {"children": [
                 {"type": "element", "typeName": "Step", "statementId": "s1", "props": {"n": 1, "x": 5, "y": 6, "text": "Click here"}},
-                {"type": "element", "typeName": "Arrow", "statementId": "a1", "props": {"fromX": 0, "fromY": 0, "toX": 50, "toY": 60}}]}}]}}))
+                {"type": "element", "typeName": "Arrow", "statementId": "a1", "props": {"fromX": 0, "fromY": 0, "toX": 50, "toY": 60}}]}}]}}),
+        )
     }
 
     #[test]
@@ -205,7 +257,15 @@ mod tests {
         assert_eq!(ids, ["h1", "s1", "a1"]);
         assert_eq!(
             anchors[0].shape,
-            AnchorShape::Highlight { rect: Rect { x: 10.0, y: 20.0, w: 100.0, h: 40.0 }, label: Some("Wi-Fi".into()) }
+            AnchorShape::Highlight {
+                rect: Rect {
+                    x: 10.0,
+                    y: 20.0,
+                    w: 100.0,
+                    h: 40.0
+                },
+                label: Some("Wi-Fi".into())
+            }
         );
         let kids = panel.unwrap().elements("children").unwrap();
         let names: Vec<_> = kids.iter().map(|k| k.type_name.as_str()).collect();
@@ -215,8 +275,10 @@ mod tests {
 
     #[test]
     fn only_anchors_means_no_panel() {
-        let root = el(json!({"type": "element", "typeName": "Card", "props": {"children": [
-            {"type": "element", "typeName": "Highlight", "props": {"x": 1, "y": 2, "w": 3, "h": 4}}]}}));
+        let root = el(
+            json!({"type": "element", "typeName": "Card", "props": {"children": [
+            {"type": "element", "typeName": "Highlight", "props": {"x": 1, "y": 2, "w": 3, "h": 4}}]}}),
+        );
         let (anchors, panel) = split(&root, true).unwrap();
         assert_eq!(anchors.len(), 1);
         assert!(panel.is_none());
@@ -224,8 +286,10 @@ mod tests {
 
     #[test]
     fn non_numeric_coordinates_fail_loudly_but_wait_while_streaming() {
-        let root = el(json!({"type": "element", "typeName": "Card", "props": {"children": [
-            {"type": "element", "typeName": "Highlight", "props": {"x": "left", "y": 2, "w": 3, "h": 4}}]}}));
+        let root = el(
+            json!({"type": "element", "typeName": "Card", "props": {"children": [
+            {"type": "element", "typeName": "Highlight", "props": {"x": "left", "y": 2, "w": 3, "h": 4}}]}}),
+        );
         let err = split(&root, true).unwrap_err();
         assert!(err.contains("`x` must be a number"), "{err}");
         assert!(split(&root, false).unwrap().0.is_empty());
