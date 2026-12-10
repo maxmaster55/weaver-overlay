@@ -52,6 +52,7 @@ pub fn render(opts: &RenderOptions) -> Result<usize, String> {
     view.set(
         Card::Thinking {
             question: opts.question.clone(),
+            progress: None,
         },
         vec![],
     )?;

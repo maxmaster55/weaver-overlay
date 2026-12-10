@@ -9,16 +9,20 @@ use resvg::tiny_skia::Pixmap;
 use x11rb::connection::{Connection, RequestConnection};
 use x11rb::protocol::shape::{self, ConnectionExt as _, SK, SO};
 use x11rb::protocol::xproto::{
-    ClipOrdering, ColormapAlloc, ConfigureWindowAux, ConnectionExt as _, CreateGCAux,
+    Atom, AtomEnum, ClipOrdering, ColormapAlloc, ConfigureWindowAux, ConnectionExt as _, CreateGCAux,
     CreateWindowAux, EventMask, GrabMode, GrabStatus, ImageFormat, Keycode, ModMask, PropMode,
-    Rectangle, StackMode, VisualClass, Window, WindowClass,
+    Rectangle, SelectionNotifyEvent, SelectionRequestEvent, StackMode, VisualClass, Window, WindowClass,
+    KEY_PRESS_EVENT, KEY_RELEASE_EVENT, BUTTON_PRESS_EVENT, BUTTON_RELEASE_EVENT, MOTION_NOTIFY_EVENT,
+    SELECTION_NOTIFY_EVENT,
 };
+use x11rb::protocol::xtest::ConnectionExt as _;
 use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
 use x11rb::CURRENT_TIME;
 
-use super::{bgrx_to_pixmap, clamp_damage, rgba_to_bgra, Backend, Input, Rows, Trigger};
+use super::{bgrx_to_pixmap, clamp_damage, rgba_to_bgra, Backend, Control, Input, Rows, Trigger};
+use crate::actions::{self, MouseButton, PcAction};
 use crate::anchors::Rect;
 use crate::machine::{Key, Keyboard};
 
@@ -57,7 +61,7 @@ impl Hotkey {
             "return" | "enter" => XK_RETURN,
             k if k.starts_with('f')
                 && k.len() > 1
-                && k[1..].parse::<u32>().is_ok_and(|n| (1..=12).contains(&n)) =>
+                && k[1..].parse::<u32>().is_ok_and(|n| (1..=24).contains(&n)) =>
             {
                 0xffbe + k[1..].parse::<u32>().expect("checked") - 1
             }
@@ -94,10 +98,20 @@ pub struct X11 {
     per_keycode: usize,
     keysyms: Vec<u32>,
     hotkey: Option<(Keycode, ModMask, String)>,
+    copilot: Option<Keycode>,
     escape: Keycode,
     mapped: bool,
     grabbed_keyboard: bool,
     max_request: usize,
+    atom_clipboard: Atom,
+    atom_primary: Atom,
+    atom_utf8: Atom,
+    atom_targets: Atom,
+    atom_text: Atom,
+    atom_string: Atom,
+    atom_atom: Atom,
+    atom_property: Atom,
+    clip_text: Option<String>,
 }
 
 fn err(what: &str) -> impl Fn(String) -> String + '_ {
@@ -188,7 +202,7 @@ impl X11 {
                 .border_pixel(0)
                 .colormap(cmap)
                 .override_redirect(1)
-                .event_mask(EventMask::BUTTON_PRESS | EventMask::KEY_PRESS),
+                .event_mask(EventMask::BUTTON_PRESS | EventMask::KEY_PRESS | EventMask::PROPERTY_CHANGE),
         )
         .map_err(|e| err("create window")(e.to_string()))?;
         conn.change_property8(
@@ -237,6 +251,23 @@ impl X11 {
         };
         let escape = keycode_of(XK_ESCAPE).ok_or("X11: this keyboard has no Escape key")?;
 
+        let intern = |conn: &RustConnection, name: &[u8]| -> Result<Atom, String> {
+            Ok(conn
+                .intern_atom(false, name)
+                .map_err(|e| err("intern atom")(e.to_string()))?
+                .reply()
+                .map_err(|e| err("intern atom")(e.to_string()))?
+                .atom)
+        };
+        let atom_clipboard = intern(&conn, b"CLIPBOARD")?;
+        let atom_primary = AtomEnum::PRIMARY.into();
+        let atom_utf8 = intern(&conn, b"UTF8_STRING")?;
+        let atom_targets = intern(&conn, b"TARGETS")?;
+        let atom_text = intern(&conn, b"TEXT")?;
+        let atom_string = AtomEnum::STRING.into();
+        let atom_atom = AtomEnum::ATOM.into();
+        let atom_property = intern(&conn, b"WEAVER_SEL")?;
+
         let mut x = X11 {
             max_request: conn.maximum_request_bytes(),
             conn,
@@ -249,9 +280,19 @@ impl X11 {
             per_keycode,
             keysyms: map.keysyms,
             hotkey: hk.clone(),
+            copilot: None,
             escape,
             mapped: false,
             grabbed_keyboard: false,
+            atom_clipboard,
+            atom_primary,
+            atom_utf8,
+            atom_targets,
+            atom_text,
+            atom_string,
+            atom_atom,
+            atom_property,
+            clip_text: None,
         };
         x.set_input(&[])?;
         if let Some((code, mods, name)) = hk {
@@ -265,7 +306,33 @@ impl X11 {
                     })?;
             }
         }
+        // Copilot key on many laptops: Shift+Super+F23. Missing or already
+        // grabbed is fine — Super+a still works.
+        if let Some(code) = x.keycode_of(0xffd4) {
+            let mods = ModMask::SHIFT | ModMask::M4;
+            let mut grabbed = false;
+            for mods in lock_variants(mods) {
+                if x.conn
+                    .grab_key(true, root, mods, code, GrabMode::ASYNC, GrabMode::ASYNC)
+                    .map_err(|e| err("grab Copilot")(e.to_string()))?
+                    .check()
+                    .is_ok()
+                {
+                    grabbed = true;
+                }
+            }
+            if grabbed {
+                x.copilot = Some(code);
+            }
+        }
         Ok(x)
+    }
+
+    fn keycode_of(&self, sym: u32) -> Option<Keycode> {
+        self.keysyms
+            .chunks(self.per_keycode)
+            .position(|syms| syms.first() == Some(&sym))
+            .map(|i| self.min_keycode + i as u8)
     }
 
     fn set_input(&mut self, rects: &[Rect]) -> Result<(), String> {
@@ -403,12 +470,22 @@ impl Backend for X11 {
             match event {
                 Event::KeyPress(k)
                     if k.event == self.root
-                        && self.hotkey.as_ref().is_some_and(|h| h.0 == k.detail) =>
+                        && (self.hotkey.as_ref().is_some_and(|h| h.0 == k.detail)
+                            || self.copilot == Some(k.detail)) =>
                 {
                     out.push(Input::Hotkey)
                 }
                 Event::KeyPress(k) => {
-                    if let Some(key) = key_of(self.keysym(k.detail, u16::from(k.state))) {
+                    let state = u16::from(k.state);
+                    let keysym = self.keysym(k.detail, state);
+                    let key = if state & u16::from(ModMask::CONTROL) != 0
+                        && matches!(key_of(keysym), Some(Key::Char('n' | 'N')))
+                    {
+                        Some(Key::NewChat)
+                    } else {
+                        key_of(keysym)
+                    };
+                    if let Some(key) = key {
                         out.push(Input::Key(key));
                     }
                 }
@@ -416,6 +493,7 @@ impl Backend for X11 {
                     x: b.event_x as f64,
                     y: b.event_y as f64,
                 }),
+                Event::SelectionRequest(r) => self.answer_selection(r)?,
                 Event::Error(e) => return Err(format!("X11 error: {e:?}")),
                 _ => {}
             }
@@ -533,6 +611,219 @@ impl Backend for X11 {
     }
 }
 
+
+
+impl X11 {
+    fn fake(&self, ty: u8, detail: u8, x: i16, y: i16) -> Result<(), String> {
+        self.conn
+            .xtest_fake_input(ty, detail, CURRENT_TIME, self.root, x, y, 0)
+            .map_err(|e| err("XTest")(e.to_string()))?;
+        Ok(())
+    }
+
+    fn tap_key(&self, keysym: u32, down: bool) -> Result<(), String> {
+        let code = self.keycode_of(keysym).ok_or_else(|| {
+            format!("X11: no keycode for keysym {keysym:#x} on this keyboard")
+        })?;
+        self.fake(if down { KEY_PRESS_EVENT } else { KEY_RELEASE_EVENT }, code, 0, 0)
+    }
+
+    fn chord(&mut self, keys: &str) -> Result<(), String> {
+        let syms = actions::chord(keys)?;
+        for s in &syms {
+            self.tap_key(*s, true)?;
+        }
+        for s in syms.iter().rev() {
+            self.tap_key(*s, false)?;
+        }
+        self.sync()
+    }
+
+    fn move_pointer(&self, x: i32, y: i32) -> Result<(), String> {
+        let x = x.clamp(0, self.width.saturating_sub(1) as i32) as i16;
+        let y = y.clamp(0, self.height.saturating_sub(1) as i32) as i16;
+        self.fake(MOTION_NOTIFY_EVENT, 0, x, y)?;
+        self.sync()
+    }
+
+    fn tap_button(&self, button: u8) -> Result<(), String> {
+        self.fake(BUTTON_PRESS_EVENT, button, 0, 0)?;
+        self.fake(BUTTON_RELEASE_EVENT, button, 0, 0)?;
+        self.sync()
+    }
+
+    fn answer_selection(&mut self, req: SelectionRequestEvent) -> Result<(), String> {
+        let mut property = req.property;
+        match (self.clip_text.as_deref(), req.target) {
+            (Some(_), t) if t == self.atom_targets => {
+                let atoms = [self.atom_utf8, self.atom_text, self.atom_string, self.atom_targets];
+                self.conn
+                    .change_property32(PropMode::REPLACE, req.requestor, property, self.atom_atom, &atoms)
+                    .map_err(|e| err("clipboard TARGETS")(e.to_string()))?;
+            }
+            (Some(text), t) if t == self.atom_utf8 || t == self.atom_text || t == self.atom_string => {
+                self.conn
+                    .change_property8(PropMode::REPLACE, req.requestor, property, t, text.as_bytes())
+                    .map_err(|e| err("clipboard data")(e.to_string()))?;
+            }
+            _ => property = x11rb::NONE,
+        }
+        let ev = SelectionNotifyEvent {
+            response_type: SELECTION_NOTIFY_EVENT,
+            sequence: 0,
+            time: req.time,
+            requestor: req.requestor,
+            selection: req.selection,
+            target: req.target,
+            property,
+        };
+        self.conn
+            .send_event(false, req.requestor, EventMask::NO_EVENT, ev)
+            .map_err(|e| err("SelectionNotify")(e.to_string()))?;
+        self.flush()
+    }
+
+    fn take_clipboard(&mut self, text: String) -> Result<Option<String>, String> {
+        let prev = self.convert_selection(self.atom_clipboard);
+        self.clip_text = Some(text);
+        self.conn
+            .set_selection_owner(self.win, self.atom_clipboard, CURRENT_TIME)
+            .map_err(|e| err("own CLIPBOARD")(e.to_string()))?;
+        self.sync()?;
+        Ok(prev)
+    }
+
+    fn restore_clipboard(&mut self, prev: Option<String>) -> Result<(), String> {
+        match prev {
+            Some(text) => {
+                self.clip_text = Some(text);
+                self.conn
+                    .set_selection_owner(self.win, self.atom_clipboard, CURRENT_TIME)
+                    .map_err(|e| err("restore CLIPBOARD")(e.to_string()))?;
+            }
+            None => {
+                // Leave what we pasted rather than emptying the clipboard.
+            }
+        }
+        self.sync()
+    }
+
+    fn convert_selection(&mut self, selection: Atom) -> Option<String> {
+        if self
+            .conn
+            .convert_selection(self.win, selection, self.atom_utf8, self.atom_property, CURRENT_TIME)
+            .is_err()
+        {
+            return None;
+        }
+        let _ = self.conn.flush();
+        let deadline = std::time::Instant::now() + Duration::from_millis(200);
+        while std::time::Instant::now() < deadline {
+            match self.conn.poll_for_event() {
+                Ok(Some(Event::SelectionNotify(n))) if n.requestor == self.win && n.property != x11rb::NONE => {
+                    return self.read_property();
+                }
+                Ok(Some(Event::SelectionRequest(r))) => {
+                    let _ = self.answer_selection(r);
+                }
+                Ok(Some(_)) | Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+                Err(_) => return None,
+            }
+        }
+        None
+    }
+
+    fn read_property(&mut self) -> Option<String> {
+        let reply = self
+            .conn
+            .get_property(true, self.win, self.atom_property, AtomEnum::ANY, 0, 64 * 1024)
+            .ok()?
+            .reply()
+            .ok()?;
+        let bytes = reply.value;
+        let mut s = String::from_utf8_lossy(&bytes).into_owned();
+        if s.chars().count() > 2000 {
+            s = s.chars().take(2000).collect();
+        }
+        if s.is_empty() {
+            None
+        } else {
+            Some(s)
+        }
+    }
+
+    fn serve_briefly(&mut self, wait: Duration) {
+        let deadline = std::time::Instant::now() + wait;
+        while std::time::Instant::now() < deadline {
+            match self.conn.poll_for_event() {
+                Ok(Some(Event::SelectionRequest(r))) => {
+                    let _ = self.answer_selection(r);
+                }
+                Ok(Some(_)) | Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+                Err(_) => break,
+            }
+        }
+    }
+}
+
+impl Control for X11 {
+    fn act(&mut self, action: &PcAction) -> Result<(), String> {
+        if self
+            .conn
+            .extension_information(x11rb::protocol::xtest::X11_EXTENSION_NAME)
+            .map_err(|e| err("query XTEST")(e.to_string()))?
+            .is_none()
+        {
+            return Err("X11: the XTEST extension is missing, so the overlay cannot type or click".into());
+        }
+        match action {
+            PcAction::Paste { text, terminal } => {
+                let prev = self.take_clipboard(text.clone())?;
+                let keys = if *terminal { "ctrl+shift+v" } else { "ctrl+v" };
+                self.chord(keys)?;
+                self.serve_briefly(Duration::from_millis(250));
+                self.restore_clipboard(prev)
+            }
+            PcAction::Keys(keys) => self.chord(keys),
+            PcAction::Click { x, y, button, double } => {
+                self.move_pointer(*x, *y)?;
+                let b = match button {
+                    MouseButton::Left => 1,
+                    MouseButton::Right => 3,
+                };
+                self.tap_button(b)?;
+                if *double {
+                    std::thread::sleep(Duration::from_millis(50));
+                    self.tap_button(b)?;
+                }
+                Ok(())
+            }
+            PcAction::Scroll { x, y, dy } => {
+                self.move_pointer(*x, *y)?;
+                let b = if *dy < 0 { 4 } else { 5 };
+                for _ in 0..dy.unsigned_abs().max(1) {
+                    self.tap_button(b)?;
+                }
+                Ok(())
+            }
+            PcAction::OpenUrl(url) => {
+                std::process::Command::new("xdg-open")
+                    .arg(url)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn()
+                    .map_err(|e| format!("open_url: xdg-open: {e}"))?;
+                Ok(())
+            }
+        }
+    }
+
+    fn selected_text(&mut self) -> Option<String> {
+        self.convert_selection(self.atom_primary)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -554,6 +845,7 @@ mod tests {
             }
         );
         assert_eq!(Hotkey::parse("Super+a").unwrap().keysym, 'a' as u32);
+        assert_eq!(Hotkey::parse("Shift+Super+F23").unwrap().keysym, 0xffd4);
         assert!(Hotkey::parse("Hyper+slash").is_err());
         assert!(Hotkey::parse("Super+Banana").is_err());
     }

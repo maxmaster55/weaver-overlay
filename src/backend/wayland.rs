@@ -41,7 +41,8 @@ use xkbcommon_dl::{
     xkbcommon_option, XkbCommon,
 };
 
-use super::{bgrx_to_pixmap, clamp_damage, rgba_to_bgra, rgbx_to_pixmap, Backend, Input, Rows, Trigger};
+use super::{bgrx_to_pixmap, clamp_damage, rgba_to_bgra, rgbx_to_pixmap, Backend, Control, Input, Rows, Trigger};
+use crate::actions::{MouseButton, PcAction};
 use crate::anchors::Rect;
 use crate::machine::{Key, Keyboard};
 
@@ -870,6 +871,114 @@ impl Dispatch<WlKeyboard, ()> for St {
             }
             _ => {}
         }
+    }
+}
+
+fn have_bin(name: &str) -> bool {
+    std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+        .any(|p| p.join(name).is_file())
+}
+
+fn run_bin(bin: &str, args: &[&str], stdin: Option<&str>) -> Result<(), String> {
+    let mut cmd = std::process::Command::new(bin);
+    cmd.args(args)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped());
+    let mut child = cmd.spawn().map_err(|e| format!("{bin}: {e}"))?;
+    if let (Some(text), Some(mut sin)) = (stdin, child.stdin.take()) {
+        use std::io::Write;
+        let _ = sin.write_all(text.as_bytes());
+    }
+    let out = child.wait_with_output().map_err(|e| format!("{bin}: {e}"))?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(format!(
+            "{bin} failed: {}",
+            String::from_utf8_lossy(&out.stderr).chars().take(200).collect::<String>()
+        ))
+    }
+}
+
+impl Control for Wayland {
+    fn act(&mut self, action: &PcAction) -> Result<(), String> {
+        let need = "Wayland: install `wtype` or `ydotool` (and `wl-copy` to paste) to control the PC from the overlay";
+        match action {
+            PcAction::Paste { text, terminal } => {
+                if have_bin("wl-copy") {
+                    run_bin("wl-copy", &[], Some(text))?;
+                } else {
+                    return Err("Wayland: `wl-copy` is not on PATH, so the overlay cannot paste".into());
+                }
+                if have_bin("wtype") {
+                    if *terminal {
+                        run_bin("wtype", &["-M", "ctrl", "-M", "shift", "v", "-m", "shift", "-m", "ctrl"], None)
+                    } else {
+                        run_bin("wtype", &["-M", "ctrl", "v", "-m", "ctrl"], None)
+                    }
+                } else if have_bin("ydotool") {
+                    let keys = if *terminal { "29:1 42:1 47:1 47:0 42:0 29:0" } else { "29:1 47:1 47:0 29:0" };
+                    run_bin("ydotool", &["key", keys], None)
+                } else {
+                    Err(need.into())
+                }
+            }
+            PcAction::Keys(keys) => {
+                if have_bin("wtype") {
+                    run_bin("wtype", &["-k", keys], None)
+                } else {
+                    Err(need.into())
+                }
+            }
+            PcAction::Click { x, y, button, double } => {
+                if !have_bin("ydotool") {
+                    return Err("Wayland: `ydotool` is not on PATH, so the overlay cannot click".into());
+                }
+                run_bin("ydotool", &["mousemove", "--absolute", &x.to_string(), &y.to_string()], None)?;
+                let btn = match button {
+                    MouseButton::Left => "0",
+                    MouseButton::Right => "1",
+                };
+                let times = if *double { "2" } else { "1" };
+                run_bin("ydotool", &["click", "--repeat", times, btn], None)
+            }
+            PcAction::Scroll { x, y, dy } => {
+                if !have_bin("ydotool") {
+                    return Err("Wayland: `ydotool` is not on PATH, so the overlay cannot scroll".into());
+                }
+                run_bin("ydotool", &["mousemove", "--absolute", &x.to_string(), &y.to_string()], None)?;
+                run_bin("ydotool", &["mousemove", "--wheel", "0", &(-dy).to_string()], None)
+            }
+            PcAction::OpenUrl(url) => {
+                std::process::Command::new("xdg-open")
+                    .arg(url)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn()
+                    .map_err(|e| format!("open_url: xdg-open: {e}"))?;
+                Ok(())
+            }
+        }
+    }
+
+    fn selected_text(&mut self) -> Option<String> {
+        if !have_bin("wl-paste") {
+            return None;
+        }
+        let out = std::process::Command::new("wl-paste")
+            .args(["--primary", "--no-newline"])
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let mut s = String::from_utf8_lossy(&out.stdout).into_owned();
+        if s.chars().count() > 2000 {
+            s = s.chars().take(2000).collect();
+        }
+        (!s.is_empty()).then_some(s)
     }
 }
 

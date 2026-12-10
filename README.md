@@ -46,7 +46,7 @@ OpenUI in another font.
 
 | Desktop | Status | Notes |
 |---|---|---|
-| X11 (any WM) | ✅ verified live (Cinnamon) | built-in hotkey `Super+/` (`--hotkey`) |
+| X11 (any WM) | ✅ verified live (Cinnamon) | built-in hotkey `Super+a` (`--hotkey`); also grabs the Copilot key (`Shift+Super+F23`) when present |
 | sway | ✅ verified live (nested) | wlr-layer-shell + wlr-screencopy |
 | Hyprland | expected to work, untested | wlr-layer-shell + wlr-screencopy |
 | niri | expected to work, untested | wlr-layer-shell + wlr-screencopy |
@@ -57,17 +57,17 @@ Wayland has no global hotkeys, so bind `weaver-overlay ask` in your compositor.
 
 **sway** (`~/.config/sway/config`)
 ```
-bindsym $mod+slash exec weaver-overlay ask
+bindsym $mod+a exec weaver-overlay ask
 ```
 
 **Hyprland** (`~/.config/hypr/hyprland.conf`)
 ```
-bind = SUPER, slash, exec, weaver-overlay ask
+bind = SUPER, A, exec, weaver-overlay ask
 ```
 
 **niri** (`~/.config/niri/config.kdl`, inside `binds { }`)
 ```
-Mod+Slash { spawn "weaver-overlay" "ask"; }
+Mod+A { spawn "weaver-overlay" "ask"; }
 ```
 
 **KDE Plasma**: System Settings → Shortcuts → Add Command → `weaver-overlay ask`.
@@ -80,9 +80,21 @@ weaver-overlay daemon --capture-cmd 'spectacle -b -n -f -o {out}'
 
 The card is an [openui-native](../openui-native/README.md) `Surface`: OpenUI's
 components in OpenUI's dark tokens. Replies are parsed and evaluated by
-openui-lang, so `$state`, expressions and forms work as in OpenUI. The overlay
-provides no tools: a `Query`/`Mutation` in a reply logs an error and evaluates
-as "no such tool" (openui-native's `NoTools`); the daemon keeps running.
+openui-lang, so `$state`, expressions and forms work as in OpenUI.
+
+PC control uses OpenUI `Mutation` tools. A button's `@Run(ref)` (or a task
+step named `next`) asks permission first: Allow once, Allow for this task, or
+Deny. Enter allows once; Escape denies. The overlay hides before it types or
+clicks so input goes to the focused window, never itself. Tools:
+
+- `paste_text {text, terminal?}` — clipboard + Ctrl+V (Ctrl+Shift+V in a terminal)
+- `press_keys {keys}` — a chord like `ctrl+s`
+- `click {x, y, button?, double?}` — screenshot pixels
+- `scroll {x, y, dy}`
+- `open_url {url}` — http(s) via `xdg-open`
+
+There is no shell tool. On Wayland, actions need `wtype`/`ydotool`/`wl-copy`
+on PATH; otherwise the card shows an error.
 
 | Component | Drawn |
 |---|---|
@@ -92,8 +104,10 @@ as "no such tool" (openui-native's `NoTools`); the daemon keeps running.
 
 - Buttons run their action plan in the runtime. `@ToAssistant("…")` (or no
   action: the label is sent, as in OpenUI) becomes the next user turn, with a
-  fresh screenshot. A plan that ends in any other event (`@OpenUrl`, …) shows
-  an error; `@Set` and other state changes just update the card.
+  fresh screenshot. `@Run` of a PC `Mutation` shows the permission card, then
+  runs the action if you allow it. A plan that ends in any other event
+  (`@OpenUrl`, …) shows an error; `@Set` and other state changes just update
+  the card.
 
 ## How a reply streams
 

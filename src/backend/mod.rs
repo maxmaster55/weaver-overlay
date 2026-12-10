@@ -6,6 +6,7 @@ use std::os::fd::BorrowedFd;
 
 use resvg::tiny_skia::Pixmap;
 
+use crate::actions::PcAction;
 use crate::anchors::Rect;
 use crate::machine::{Key, Keyboard};
 
@@ -35,7 +36,16 @@ pub enum Trigger {
     External,
 }
 
-pub trait Backend {
+/// Input the overlay injects into the desktop. Implemented per backend so
+/// the state machine stays pure.
+pub trait Control {
+    /// Hide is the caller's job: this types into whatever currently has focus.
+    fn act(&mut self, action: &PcAction) -> Result<(), String>;
+    /// The PRIMARY selection (X11) or `wl-paste --primary`, best-effort.
+    fn selected_text(&mut self) -> Option<String>;
+}
+
+pub trait Backend: Control {
     fn name(&self) -> &'static str;
     /// Screen size in pixels; overlay frames and captures are this size.
     fn size(&self) -> (u32, u32);

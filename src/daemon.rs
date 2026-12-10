@@ -14,6 +14,10 @@ use std::time::{Duration, Instant};
 
 use rustix::event::{poll, PollFd, PollFlags, Timespec};
 
+use openui_lang::parser::ParseResult;
+
+use crate::actions::{self, PcAction};
+use crate::anchors::{Anchor, AnchorShape, Point, Rect};
 use crate::backend::{self, Backend, Input, Trigger};
 use crate::machine::{reduce, Effect, Event, Key, State, Turn};
 use crate::model::{self, ModelConfig};
@@ -131,6 +135,10 @@ pub struct Daemon {
     opts: DaemonOptions,
     dirty: bool,
     quit: bool,
+    /// The finished reply, waiting to be drawn once.
+    finished: Option<ParseResult>,
+    /// Last drawn reply, so denying permission can restore it.
+    shown_reply: Option<ParseResult>,
 }
 
 impl Drop for Daemon {
@@ -171,7 +179,7 @@ impl Daemon {
         Ok(Daemon {
             view: View::new(w, h),
             backend,
-            state: State::Idle,
+            state: State::idle(),
             source: None,
             request: None,
             generation: 0,
@@ -184,6 +192,8 @@ impl Daemon {
             opts,
             dirty: false,
             quit: false,
+            finished: None,
+            shown_reply: None,
         })
     }
 
@@ -273,7 +283,10 @@ impl Daemon {
 
     fn on_request(&mut self, req: Request) -> Result<(), String> {
         match req {
-            Request::Ask(question) => self.event(Event::Trigger { question }),
+            Request::Ask(question) => self.event(Event::Trigger {
+                question,
+                now: Instant::now(),
+            }),
             Request::Dismiss => self.event(Event::Key(Key::Escape)),
             Request::Quit => {
                 self.quit = true;
@@ -284,10 +297,16 @@ impl Daemon {
 
     fn on_input(&mut self, input: Input) -> Result<(), String> {
         match input {
-            Input::Hotkey => self.event(Event::Trigger { question: None }),
+            Input::Hotkey => self.event(Event::Trigger {
+                question: None,
+                now: Instant::now(),
+            }),
             Input::Key(k) => self.event(Event::Key(k)),
             Input::Press { x, y } => match self.view.press_at(x, y) {
                 Ok(Press::ToAssistant(message)) => self.event(Event::Pressed { message }),
+                Ok(Press::Act(action)) => self.event(Event::Requested(action)),
+                Ok(Press::Permit(p)) => self.event(Event::Permit(p)),
+                Ok(Press::NewChat) => self.event(Event::NewChat),
                 Ok(Press::Card | Press::Outside) => {
                     self.dirty = true;
                     Ok(())
@@ -306,13 +325,28 @@ impl Daemon {
             ModelMsg::Token(t) => self.event(Event::Token(t)),
             ModelMsg::Done => {
                 self.request = None;
-                self.event(Event::Done)
+                match self.finish_reply() {
+                    Ok(action) => self.event(Event::Done { action }),
+                    Err(e) => self.event(Event::AskFailed(e)),
+                }
             }
             ModelMsg::Failed(e) => {
                 self.request = None;
                 self.event(Event::AskFailed(e))
             }
         }
+    }
+
+    fn finish_reply(&mut self) -> Result<Option<PcAction>, String> {
+        let Some(source) = self.source.take() else {
+            return Ok(None);
+        };
+        let result = source
+            .finish()
+            .map_err(|e| format!("the model's reply is not valid OpenUI Lang: {e}"))?;
+        let action = actions::planned(&result)?;
+        self.finished = Some(result);
+        Ok(action)
     }
 
     /// Feed an event through `reduce` and run what it asks for.
@@ -323,7 +357,7 @@ impl Daemon {
                 Event::Token(t) => Some(t.clone()),
                 _ => None,
             };
-            let state = std::mem::replace(&mut self.state, State::Idle);
+            let state = std::mem::replace(&mut self.state, State::idle());
             let was_shown = state.on_screen();
             let (state, effects) = reduce(state, event);
             self.state = state;
@@ -361,15 +395,21 @@ impl Daemon {
                 }
                 Ok(None)
             }
-            Effect::Capture => {
+            Effect::Capture { selection } => {
+                let sel = if selection {
+                    self.backend.selected_text()
+                } else {
+                    None
+                };
                 let shot = match &self.opts.capture_cmd {
                     Some(cmd) => backend::capture_with(cmd),
                     None => self.backend.capture(),
                 };
                 Ok(Some(match shot {
-                    Ok(px) if (px.width(), px.height()) == self.backend.size() => {
-                        Event::Captured(Arc::new(px))
-                    }
+                    Ok(px) if (px.width(), px.height()) == self.backend.size() => Event::Captured {
+                        shot: Arc::new(px),
+                        selection: sel,
+                    },
                     Ok(px) => Event::CaptureFailed(format!(
                         "the capture is {}x{} but the overlay is {:?}",
                         px.width(),
@@ -400,6 +440,13 @@ impl Daemon {
                 self.view.fade_out();
                 self.dirty = true;
                 Ok(None)
+            }
+            Effect::Act(action) => {
+                let result = self.backend.act(&action);
+                if result.is_ok() {
+                    std::thread::sleep(Duration::from_millis(400));
+                }
+                Ok(Some(Event::Acted(result)))
             }
         }
     }
@@ -470,10 +517,17 @@ impl Daemon {
     fn sync_view(&mut self) -> Result<(), String> {
         self.dirty = true;
         let shown = match &self.state {
-            State::Idle | State::Capturing { .. } | State::Dismissing | State::Streaming { .. } => {
-                Ok(())
-            }
-            State::Interacting { input, turns, .. } => {
+            State::Idle { .. }
+            | State::Capturing { .. }
+            | State::Acting { .. }
+            | State::Dismissing { .. }
+            | State::Streaming { .. } => Ok(()),
+            State::Interacting {
+                input,
+                turns,
+                selection,
+                ..
+            } => {
                 let question = (!turns.is_empty())
                     .then(|| self.state.question().map(str::to_owned))
                     .flatten();
@@ -481,29 +535,52 @@ impl Daemon {
                     Card::Prompt {
                         input: input.clone(),
                         question,
+                        selection: selection.is_some(),
                     },
                     vec![],
                 )
             }
             State::Asking { .. } => {
                 let q = self.state.question().unwrap_or_default().to_owned();
-                self.view.set(Card::Thinking { question: q }, vec![])
+                let progress = self.state.task().map(|t| {
+                    format!(
+                        "Step {} · {}",
+                        t.steps.max(1),
+                        t.doing
+                    )
+                });
+                self.view.set(
+                    Card::Thinking {
+                        question: q,
+                        progress,
+                    },
+                    vec![],
+                )
             }
-            // `None` once the final reply is drawn: later events in Showing redraw nothing new.
-            State::Showing { .. } => match self.source.take() {
-                Some(source) => source
-                    .finish()
-                    .map_err(|e| format!("the model's reply is not valid OpenUI Lang: {e}"))
-                    .and_then(|reply| self.view.show_reply(reply, true)),
+            State::Permitting { action, .. } => self.view.set(
+                Card::Permit {
+                    action: action.describe(),
+                },
+                action_anchors(action),
+            ),
+            State::Showing { .. } => match self.finished.take() {
+                Some(result) => {
+                    self.shown_reply = Some(result.clone());
+                    self.view.show_reply(result, true)
+                }
+                None if matches!(self.view.card(), Card::Permit { .. }) => {
+                    match self.shown_reply.clone() {
+                        Some(result) => self.view.show_reply(result, true),
+                        None => Ok(()),
+                    }
+                }
                 None => Ok(()),
             },
-            State::Error { message } => {
+            State::Error { message, .. } => {
                 eprintln!("weaver-overlay: {message}");
                 Err(message.clone())
             }
         };
-        // The error card is drawn with the same panel; if even that fails
-        // (Inter missing), the daemon can't show anything and stops.
         shown.or_else(|e| self.view.set(Card::Error(e), vec![]))
     }
 
@@ -518,9 +595,9 @@ impl Daemon {
             }
         }
         let moving = self.view.advance(dt);
-        if matches!(self.state, State::Dismissing) && self.view.faded_out() {
+        if matches!(self.state, State::Dismissing { .. }) && self.view.faded_out() {
             self.present()?;
-            return self.event(Event::FadedOut);
+            return self.event(Event::FadedOut { now: Instant::now() });
         }
         self.present()?;
         self.dirty = moving;
@@ -556,6 +633,37 @@ pub fn check(kind: backend::Kind) -> Result<String, String> {
         "{} backend OK: {w}x{h}, overlay + input region + capture available",
         b.name()
     ))
+}
+
+fn action_anchors(action: &PcAction) -> Vec<Anchor> {
+    let Some((x, y)) = action.point() else {
+        return Vec::new();
+    };
+    let (x, y) = (x as f64, y as f64);
+    vec![
+        Anchor {
+            id: "pc-target".into(),
+            shape: AnchorShape::Highlight {
+                rect: Rect {
+                    x: x - 16.0,
+                    y: y - 16.0,
+                    w: 32.0,
+                    h: 32.0,
+                },
+                label: Some(action.describe()),
+            },
+        },
+        Anchor {
+            id: "pc-arrow".into(),
+            shape: AnchorShape::Arrow {
+                from: Point {
+                    x: x + 72.0,
+                    y: y + 72.0,
+                },
+                to: Point { x, y },
+            },
+        },
+    ]
 }
 
 #[cfg(test)]

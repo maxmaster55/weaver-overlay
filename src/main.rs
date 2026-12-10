@@ -23,8 +23,8 @@ enum Cmd {
         /// Display backend; default: wayland if WAYLAND_DISPLAY is set, else x11.
         #[arg(long, value_enum)]
         backend: Option<Kind>,
-        /// Global hotkey (X11 only; on Wayland bind `weaver-overlay ask` in the compositor).
-        #[arg(long, default_value = "Super+slash")]
+        /// Global hotkey (X11 only; Super+a, also the Copilot key when present). On Wayland bind `weaver-overlay ask`.
+        #[arg(long, default_value = "Super+a")]
         hotkey: String,
         /// Capture with a command instead of the backend, e.g. on KDE:
         /// 'spectacle -b -n -f -o {out}'. `{out}` is the PNG path to write.

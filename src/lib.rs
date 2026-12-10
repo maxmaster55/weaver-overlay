@@ -5,6 +5,7 @@
 //! and draws the streamed reply, written in OpenUI Lang, as OpenUI components
 //! on a transparent overlay that only takes the pointer where it draws a card.
 
+pub mod actions;
 pub mod anchors;
 pub mod backend;
 pub mod daemon;

@@ -63,8 +63,23 @@ They are drawn on the screen itself, not in the card. Put them first in root's c
 before the text. Everything else becomes a card that floats next to the anchors, so keep it short: \
 a CardHeader, a line or two of TextContent, maybe Steps or a Callout, and at most a few Buttons.\n\n\
 Buttons continue the conversation: `Button(\"I did it, what next?\", @ToAssistant(\"I did it, what next?\"))`. \
-@ToAssistant is the only action. The next turn brings a fresh screenshot, so a button like that \
-lets you check the screen and draw the next step.\n\n\
+The next turn brings a fresh screenshot, so a button like that lets you check the screen and draw the next step.\n\n\
+You can also act on the PC, but only through these tools, each a statement `name = Mutation(\"tool\", {{args}})`:\n\
+- paste_text {{text: string, terminal?: boolean}}: types text into the focused window (clipboard + Ctrl+V; terminal: true uses Ctrl+Shift+V)\n\
+- press_keys {{keys: string}}: a key chord like \"ctrl+s\", \"enter\", \"alt+tab\", \"ctrl+shift+t\"\n\
+- click {{x: number, y: number, button?: \"left\" | \"right\", double?: boolean}}: screenshot pixels\n\
+- scroll {{x: number, y: number, dy: number}}: dy notches, positive scrolls down\n\
+- open_url {{url: string}}: http(s) only\n\
+There is no shell. The user is asked for permission before every action, and the overlay hides itself first, \
+so input goes to the window that had focus before the overlay opened.\n\
+Two ways to use them:\n\
+1. A button the user may press: `p = Mutation(\"paste_text\", {{text: \"hello\"}})` and \
+`Button(\"Paste it\", Action([@Run(p)]))`.\n\
+2. To do a task yourself, name ONE action `next`, with literal arguments: \
+`next = Mutation(\"click\", {{x: 812, y: 440}})`. It runs as soon as your reply ends (after permission); \
+then you get a fresh screenshot and plan the following step. Show what you are doing in the card \
+(and mark a click target with a Highlight). Reply without `next` when the task is done, or to ask the user something. \
+Only act when the user asked you to do something, not when they asked how.\n\n\
 Be precise: only point at things you can actually see in the screenshot. If you can't find it, say so in \
 the card and draw no anchors.\n\n\
 Example:\n\
@@ -78,6 +93,16 @@ actions = Buttons([Button(\"Done, what next?\", @ToAssistant(\"I opened it, what
     )
 }
 
+/// The most turns sent per request.
+pub const MAX_TURNS: usize = 8;
+
+fn with_selection(text: &str, selection: Option<&str>) -> String {
+    match selection {
+        Some(sel) => format!("{text}\n\nThe text I have selected:\n\"\"\"\n{sel}\n\"\"\""),
+        None => text.to_owned(),
+    }
+}
+
 /// The chat request body for `turns`.
 pub fn request_body(
     config: &ModelConfig,
@@ -86,11 +111,15 @@ pub fn request_body(
     height: u32,
 ) -> Result<Value, String> {
     let mut messages = vec![json!({"role": "system", "content": system_prompt(width, height)})];
-    for turn in turns {
+    // Keep requests small: the newest turns, starting at a question.
+    let recent = &turns[turns.len().saturating_sub(MAX_TURNS)..];
+    let start = recent.iter().position(|t| matches!(t, Turn::User { .. })).unwrap_or(recent.len());
+    for turn in &recent[start..] {
         match turn {
             // Only the newest turn has a screenshot: older ones cost tokens
             // and describe a screen that no longer exists.
-            Turn::User { text, shot: Some(shot) } => {
+            Turn::User { text, shot: Some(shot), selection } => {
+                let text = with_selection(text, selection.as_deref());
                 let png = shot
                     .encode_png()
                     .map_err(|e| format!("encoding the screenshot failed: {e}"))?;
@@ -103,7 +132,9 @@ pub fn request_body(
                     {"type": "image_url", "image_url": {"url": url}},
                 ]}));
             }
-            Turn::User { text, .. } => messages.push(json!({"role": "user", "content": text})),
+            Turn::User { text, selection, .. } => {
+                messages.push(json!({"role": "user", "content": with_selection(text, selection.as_deref())}))
+            }
             Turn::Assistant { text } => {
                 messages.push(json!({"role": "assistant", "content": text}))
             }
@@ -212,15 +243,9 @@ mod tests {
     fn only_the_latest_screenshot_is_sent() {
         let shot = Arc::new(Pixmap::new(2, 2).unwrap());
         let turns = vec![
-            Turn::User {
-                text: "a".into(),
-                shot: None,
-            },
+            Turn::User { text: "a".into(), shot: None, selection: None },
             Turn::Assistant { text: "root = TextContent(\"hi\")".into() },
-            Turn::User {
-                text: "b".into(),
-                shot: Some(shot),
-            },
+            Turn::User { text: "b".into(), shot: Some(shot), selection: Some("sel".into()) },
         ];
         let cfg = ModelConfig {
             base_url: "x".into(),
@@ -232,6 +257,7 @@ mod tests {
         let msgs = body["messages"].as_array().unwrap();
         assert_eq!(msgs.len(), 4);
         assert_eq!(msgs[1]["content"], "a");
+        assert!(msgs[3]["content"][0]["text"].as_str().unwrap().contains("selected:\n\"\"\"\nsel"));
         assert!(msgs[3]["content"][1]["image_url"]["url"]
             .as_str()
             .unwrap()
@@ -241,6 +267,21 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("Highlight(x: number, y: number"));
+    }
+
+    #[test]
+    fn history_is_capped_and_starts_at_a_question() {
+        let mut turns = Vec::new();
+        for i in 0..10 {
+            turns.push(Turn::User { text: format!("q{i}"), shot: None, selection: None });
+            turns.push(Turn::Assistant { text: format!("a{i}") });
+        }
+        let cfg = ModelConfig { base_url: "x".into(), model: "m".into(), key_var: "K".into(), key: "k".into() };
+        let body = request_body(&cfg, &turns, 10, 10).unwrap();
+        let msgs = body["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 1 + MAX_TURNS);
+        assert_eq!(msgs[1]["content"], "q6");
+        assert!(system_prompt(10, 10).contains("paste_text {text: string"));
     }
 
     #[test]

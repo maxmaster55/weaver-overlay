@@ -4,17 +4,22 @@
 //! where something changed, plus the rectangles that should take the pointer. The panel is an openui-native
 //! [`Surface`], so the prompt, errors and replies all look like OpenUI.
 
+use std::cell::RefCell;
 use std::fmt::Write as _;
+use std::rc::Rc;
 
 use openui_lang::parser::{parse, ParseResult};
-use openui_lang::runtime::Runtime;
+use openui_lang::runtime::{Runtime, ToolProvider};
+use openui_lang::value::Value;
 use openui_native::text::{fonts, Weight, FAMILY, TRACKING_EM};
 use openui_native::theme as tok;
 use openui_native::{esc, motion, paint_svg, NoTools, Surface};
 use resvg::tiny_skia::{self, BlendMode, FilterQuality, Paint, Pattern, Pixmap, PixmapMut, SpreadMode, Transform};
 use weaver_motion::Animated;
 
+use crate::actions::{self, PcAction};
 use crate::anchors::{self, Anchor, AnchorShape, Rect};
+use crate::machine::Permit;
 use crate::library::{library, ANCHORS};
 
 /// Width of the reply panel, in screen pixels.
@@ -28,18 +33,34 @@ const ANCHOR_STAGGER: f64 = 0.18;
 #[derive(Clone, Debug, PartialEq)]
 pub enum Card {
     None,
-    /// The question box.
-    Prompt { input: String, question: Option<String> },
-    /// Waiting for the first token.
-    Thinking { question: String },
+    /// The question box. `question` is the one being followed up;
+    /// `selection` says the selected text goes along.
+    Prompt { input: String, question: Option<String>, selection: bool },
+    /// Waiting for the first token; `progress` is the running task's line.
+    Thinking { question: String, progress: Option<String> },
     /// A reply (streaming or complete); its parse goes straight to the panel.
     Reply,
+    /// Asking before a PC action runs: what will happen, in plain words.
+    Permit { action: String },
     Error(String),
 }
+
+/// Example questions on an empty prompt.
+pub const EXAMPLES: &[&str] = &["What am I looking at?", "Explain the selected text", "Help me fix this error"];
 
 /// A string literal in OpenUI Lang (JSON's string syntax).
 fn lit(s: &str) -> String {
     serde_json::Value::from(s).to_string()
+}
+
+/// A button that runs one of the overlay's own controls.
+fn control(id: &str, label: &str, variant: &str) -> String {
+    format!("Button({}, Action([@Run({id})]), {})", lit(label), lit(variant))
+}
+
+/// The statement behind [`control`].
+fn control_stmt(id: &str, tool: &str) -> String {
+    format!("\n{id} = Mutation({}, {{}})", lit(tool))
 }
 
 impl Card {
@@ -49,24 +70,70 @@ impl Card {
         let hint = |t: &str| format!("TextContent({}, \"small\")", lit(t));
         match self {
             Card::None | Card::Reply => None,
-            Card::Prompt { input, question } => {
+            Card::Prompt { input, question, selection } => {
                 let sub = question.as_deref().map_or("null".into(), |q| lit(&format!("Follow-up to: {q}")));
                 let value = if input.is_empty() { String::new() } else { format!("{input}▏") };
-                Some(format!(
-                    "root = Card([CardHeader(\"Ask about your screen\", {sub}), Input(\"question\", \"Where do I change the display scale?\", \"text\", null, {}), {}])",
-                    lit(&value),
-                    hint("Enter to ask · Esc to close")
-                ))
+                let mut items = vec![format!(
+                    "CardHeader(\"Ask about your screen\", {sub})"
+                )];
+                if *selection {
+                    items.push(hint("Using your selected text"));
+                }
+                items.push(format!(
+                    "Input(\"question\", \"Where do I change the display scale?\", \"text\", null, {})",
+                    lit(&value)
+                ));
+                let mut buttons: Vec<String> = Vec::new();
+                if input.is_empty() && question.is_none() {
+                    buttons.extend(EXAMPLES.iter().map(|e| {
+                        format!("Button({}, Action([@ToAssistant({})]), \"tertiary\")", lit(e), lit(e))
+                    }));
+                }
+                if question.is_some() {
+                    buttons.push(control("fresh", "New chat", "tertiary"));
+                }
+                if !buttons.is_empty() {
+                    items.push(format!("Buttons([{}])", buttons.join(", ")));
+                }
+                let keys = if question.is_some() { "Enter to ask · Ctrl+N new chat · Esc to close" } else { "Enter to ask · Esc to close" };
+                items.push(hint(keys));
+                let fresh = if question.is_some() { control_stmt("fresh", actions::NEW_CHAT) } else { String::new() };
+                Some(format!("root = Card([{}]){fresh}", items.join(", ")))
             }
-            Card::Thinking { question } => {
-                Some(format!("root = Card([CardHeader({}), {}])", lit(question), hint("Looking at your screen…")))
-            }
+            Card::Thinking { question, progress } => Some(format!(
+                "root = Card([CardHeader({}), {}])",
+                lit(question),
+                hint(progress.as_deref().unwrap_or("Looking at your screen…"))
+            )),
+            Card::Permit { action } => Some(format!(
+                "root = Card([CardHeader(\"Allow this action?\", \"weaver-overlay wants to control your PC\"), TextContent({}), Buttons([{}, {}, {}]), {}]){}{}{}",
+                lit(action),
+                control("once", "Allow once", "primary"),
+                control("task", "Allow for this task", "secondary"),
+                control("deny", "Deny", "tertiary"),
+                hint("Enter to allow once · Esc to deny"),
+                control_stmt("once", actions::ALLOW_ONCE),
+                control_stmt("task", actions::ALLOW_TASK),
+                control_stmt("deny", actions::DENY),
+            )),
             Card::Error(message) => Some(format!(
                 "root = Card([CardHeader(\"weaver-overlay\"), Callout(\"error\", \"Something went wrong\", {}), {}])",
                 lit(message),
                 hint("Esc to close")
             )),
         }
+    }
+}
+
+/// Records the tools a pressed button runs; the overlay decides what to do
+/// with them (asking permission first) instead of running them in place.
+#[derive(Clone, Default)]
+struct Recorder(Rc<RefCell<Vec<(String, Value)>>>);
+
+impl ToolProvider for Recorder {
+    fn call(&mut self, tool: &str, args: &Value) -> Option<Value> {
+        self.0.borrow_mut().push((tool.to_owned(), args.clone()));
+        Some(Value::Null)
     }
 }
 
@@ -84,6 +151,8 @@ pub struct View {
     height: u32,
     card: Card,
     panel: Option<Surface>,
+    /// What the panel's buttons asked to run.
+    calls: Recorder,
     card_h: Animated<f64>,
     card_at: (f64, f64),
     card_alpha: Animated<f64>,
@@ -103,6 +172,7 @@ impl View {
             height,
             card: Card::None,
             panel: None,
+            calls: Recorder::default(),
             card_h: Animated::resting(0.0, motion::ui()),
             card_at: (0.0, 0.0),
             card_alpha: Animated::resting(0.0, motion::ui()),
@@ -116,6 +186,10 @@ impl View {
 
     pub fn size(&self) -> (u32, u32) {
         (self.width, self.height)
+    }
+
+    pub fn card(&self) -> &Card {
+        &self.card
     }
 
     /// Show one of the overlay's own cards (not a reply) with `anchors`.
@@ -180,7 +254,7 @@ impl View {
             _ => {
                 // Only replies stream in; the overlay's own cards appear whole.
                 let animate = *card == Card::Reply;
-                let mut panel = Surface::new(library(), result, CARD_W, Box::new(NoTools), animate)?;
+                let mut panel = Surface::new(library(), result, CARD_W, Box::new(self.calls.clone()), animate)?;
                 panel.hosting(ANCHORS);
                 self.panel = Some(panel);
             }
@@ -300,15 +374,28 @@ impl View {
         let (Some(card), Some(panel)) = (self.card_rect().filter(|r| r.contains(x, y)), &mut self.panel) else {
             return Ok(Press::Outside);
         };
+        self.calls.0.borrow_mut().clear();
         let events = panel.press(x - card.x, y - card.y);
         self.retarget_height();
+        let call = self.calls.0.borrow_mut().drain(..).next();
+        if let Some((tool, args)) = call {
+            let ours = self.card != Card::Reply;
+            return match tool.as_str() {
+                actions::ALLOW_ONCE if ours => Ok(Press::Permit(Permit::Once)),
+                actions::ALLOW_TASK if ours => Ok(Press::Permit(Permit::WholeTask)),
+                actions::DENY if ours => Ok(Press::Permit(Permit::Deny)),
+                actions::NEW_CHAT if ours => Ok(Press::NewChat),
+                t if actions::INTERNAL.contains(&t) => Err(format!("a reply may not run the overlay's own `{t}`")),
+                t => PcAction::from_tool(t, &args).map(Press::Act),
+            };
+        }
         match events.into_iter().next() {
             None => Ok(Press::Card),
             Some(e) if e.kind == "continue_conversation" && e.message.is_empty() => {
                 Err("that button's message hasn't arrived yet".into())
             }
             Some(e) if e.kind == "continue_conversation" => Ok(Press::ToAssistant(e.message)),
-            Some(e) => Err(format!("the button runs `{}`; the overlay only runs @ToAssistant", e.kind)),
+            Some(e) => Err(format!("the button runs `{}`; the overlay runs @ToAssistant and @Run of a PC action", e.kind)),
         }
     }
 
@@ -471,6 +558,12 @@ pub enum Press {
     Card,
     /// Send this to the model as the next user turn.
     ToAssistant(String),
+    /// A button asked for a PC action (to be permitted first).
+    Act(PcAction),
+    /// An answer on the permission card.
+    Permit(Permit),
+    /// "New chat" on the prompt.
+    NewChat,
 }
 
 #[cfg(test)]
@@ -495,10 +588,7 @@ mod tests {
     fn prompt_card_is_centred_and_is_the_only_input() {
         let mut v = View::new(1280, 720);
         v.set(
-            Card::Prompt {
-                input: "hi".into(),
-                question: None,
-            },
+            Card::Prompt { input: "hi".into(), question: None, selection: false },
             vec![],
         )
         .unwrap();
@@ -613,5 +703,24 @@ mod tests {
             Some(Press::ToAssistant("show me the next step".into()))
         );
         assert_eq!(v.press_at(1.0, 1.0).unwrap(), Press::Outside);
+    }
+
+    #[test]
+    fn permit_card_and_example_chips_parse() {
+        let mut v = View::new(1280, 720);
+        v.set(Card::Permit { action: "Click at (812, 440)".into() }, vec![]).unwrap();
+        v.settle();
+        assert!(v.card_rect().is_some());
+        v.set(
+            Card::Prompt { input: String::new(), question: None, selection: true },
+            vec![],
+        )
+        .unwrap();
+        v.settle();
+        let src = Card::Prompt { input: String::new(), question: None, selection: true }.source().unwrap();
+        for e in EXAMPLES {
+            assert!(src.contains(e), "{src}");
+        }
+        assert!(src.contains("Using your selected text"));
     }
 }
