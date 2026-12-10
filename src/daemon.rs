@@ -406,10 +406,14 @@ impl Daemon {
                     None => self.backend.capture(),
                 };
                 Ok(Some(match shot {
-                    Ok(px) if (px.width(), px.height()) == self.backend.size() => Event::Captured {
-                        shot: Arc::new(px),
-                        selection: sel,
-                    },
+                    Ok(px) if (px.width(), px.height()) == self.backend.size() => {
+                        let shot = Arc::new(px);
+                        self.view.backdrop(shot.clone());
+                        Event::Captured {
+                            shot,
+                            selection: sel,
+                        }
+                    }
                     Ok(px) => Event::CaptureFailed(format!(
                         "the capture is {}x{} but the overlay is {:?}",
                         px.width(),

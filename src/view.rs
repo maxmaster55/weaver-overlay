@@ -21,6 +21,7 @@ use crate::actions::{self, PcAction};
 use crate::anchors::{self, Anchor, AnchorShape, Rect};
 use crate::machine::Permit;
 use crate::library::{library, ANCHORS};
+use crate::machine::Shot;
 
 /// Width of the reply panel, in screen pixels.
 pub const CARD_W: f64 = 440.0;
@@ -156,6 +157,10 @@ pub struct View {
     card_h: Animated<f64>,
     card_at: (f64, f64),
     card_alpha: Animated<f64>,
+    /// Dark (0) to light (1) tokens, cross-faded when the scheme changes.
+    light: Animated<f64>,
+    /// The newest capture, until the card it sits behind picks a scheme.
+    backdrop: Option<Shot>,
     anchors: Vec<Drawn>,
     opacity: Animated<f64>,
     clock: f64,
@@ -176,6 +181,8 @@ impl View {
             card_h: Animated::resting(0.0, motion::ui()),
             card_at: (0.0, 0.0),
             card_alpha: Animated::resting(0.0, motion::ui()),
+            light: Animated::resting(0.0, motion::ui()),
+            backdrop: None,
             anchors: Vec::new(),
             opacity: Animated::resting(1.0, motion::ui()),
             clock: 0.0,
@@ -190,6 +197,27 @@ impl View {
 
     pub fn card(&self) -> &Card {
         &self.card
+    }
+
+    /// The screen as just captured: the next card shown picks light or dark
+    /// tokens from what is behind it.
+    pub fn backdrop(&mut self, shot: Shot) {
+        self.backdrop = Some(shot);
+    }
+
+    /// Once per capture: the scheme for the screen under the card (the
+    /// whole screen when there is no card). A visible card cross-fades.
+    fn pick_scheme(&mut self) {
+        let Some(shot) = self.backdrop.take() else { return };
+        let light = tok::Scheme::behind(luminance(&shot, self.card_rect())).light();
+        if self.card_alpha.value() <= 0.0 {
+            self.light = Animated::resting(light, motion::ui());
+        } else {
+            self.light.set_target(light);
+        }
+        if let Some(panel) = &mut self.panel {
+            panel.set_light(self.light.value());
+        }
     }
 
     /// Show one of the overlay's own cards (not a reply) with `anchors`.
@@ -239,6 +267,7 @@ impl View {
             self.card = card;
         }
         self.card_at = self.place_card();
+        self.pick_scheme();
         Ok(())
     }
 
@@ -256,6 +285,7 @@ impl View {
                 let animate = *card == Card::Reply;
                 let mut panel = Surface::new(library(), result, CARD_W, Box::new(self.calls.clone()), animate)?;
                 panel.hosting(ANCHORS);
+                panel.set_light(self.light.value());
                 self.panel = Some(panel);
             }
         }
@@ -285,7 +315,7 @@ impl View {
 
     /// Jump every animation to its end (headless stills, reduced motion).
     pub fn settle(&mut self) {
-        for a in [&mut self.card_h, &mut self.card_alpha, &mut self.opacity] {
+        for a in [&mut self.card_h, &mut self.card_alpha, &mut self.light, &mut self.opacity] {
             *a = Animated::resting(a.target(), a.config());
         }
         for d in &mut self.anchors {
@@ -293,6 +323,7 @@ impl View {
             d.delay = 0.0;
         }
         if let Some(p) = &mut self.panel {
+            p.set_light(self.light.value());
             p.settle();
         }
     }
@@ -306,6 +337,12 @@ impl View {
         }
         moving |= self.card_h.advance(dt);
         moving |= self.card_alpha.advance(dt);
+        if self.light.advance(dt) {
+            moving = true;
+            if let Some(p) = &mut self.panel {
+                p.set_light(self.light.value());
+            }
+        }
         moving |= self.opacity.advance(dt);
         for d in &mut self.anchors {
             if self.clock >= d.delay {
@@ -435,7 +472,7 @@ impl View {
         if opacity <= 0.0 {
             return Ok(());
         }
-        let svg = self.anchor_svg(opacity)?;
+        let svg = tok::with_light(self.light.value(), || self.anchor_svg(opacity))?;
         if !svg.is_empty() {
             paint_svg(&svg, target, Transform::identity())?;
         }
@@ -545,6 +582,29 @@ impl View {
     }
 }
 
+/// Average WCAG relative luminance of `shot` inside `rect` (all of it when
+/// `rect` is `None` or off screen). Samples a grid, not every pixel.
+fn luminance(shot: &Pixmap, rect: Option<Rect>) -> f64 {
+    let (w, h) = (shot.width(), shot.height());
+    let clamp = |v: f64, max: u32| (v.max(0.0) as u32).min(max);
+    let (x0, y0, x1, y1) = match rect {
+        Some(r) if clamp(r.x, w) < clamp(r.right(), w) && clamp(r.y, h) < clamp(r.y + r.h, h) => {
+            (clamp(r.x, w), clamp(r.y, h), clamp(r.right(), w), clamp(r.y + r.h, h))
+        }
+        _ => (0, 0, w, h),
+    };
+    let step = ((x1 - x0).max(y1 - y0) / 64).max(1) as usize;
+    let (mut sum, mut n) = (0.0, 0u32);
+    for y in (y0..y1).step_by(step) {
+        for x in (x0..x1).step_by(step) {
+            let p = shot.pixel(x, y).expect("inside the shot").demultiply();
+            sum += tok::relative_luminance([p.red(), p.green(), p.blue()]);
+            n += 1;
+        }
+    }
+    sum / f64::from(n.max(1))
+}
+
 fn skia_rect(r: Rect) -> Option<tiny_skia::Rect> {
     tiny_skia::Rect::from_xywh(r.x as f32, r.y as f32, r.w as f32, r.h as f32)
 }
@@ -597,7 +657,7 @@ mod tests {
         assert!((r.x + r.w / 2.0 - 640.0).abs() < 1.0, "{r:?}");
         assert_eq!(v.input_rects(), vec![r]);
         let (f, _) = v.frame().unwrap();
-        assert_eq!(alpha_at(f, (r.x + 40.0) as u32, (r.y + 40.0) as u32), 255);
+        assert!(alpha_at(f, (r.x + 40.0) as u32, (r.y + 40.0) as u32) >= 229);
         assert_eq!(alpha_at(f, 5, 5), 0);
     }
 
@@ -722,5 +782,73 @@ mod tests {
             assert!(src.contains(e), "{src}");
         }
         assert!(src.contains("Using your selected text"));
+    }
+
+    fn screen(w: u32, h: u32, rgb: [u8; 3]) -> Shot {
+        let mut px = Pixmap::new(w, h).unwrap();
+        px.fill(tiny_skia::Color::from_rgba8(rgb[0], rgb[1], rgb[2], 255));
+        std::sync::Arc::new(px)
+    }
+
+    /// The card's own surface colour and alpha, in its top-left padding.
+    fn surface_px(v: &mut View) -> tiny_skia::ColorU8 {
+        let r = v.card_rect().unwrap();
+        let (f, _) = v.frame().unwrap();
+        f.pixel((r.x + 12.0) as u32, (r.y + 12.0) as u32).unwrap().demultiply()
+    }
+
+    #[test]
+    fn card_is_translucent_and_follows_the_screen_behind_it() {
+        let mut v = View::new(800, 600);
+        v.backdrop(screen(800, 600, [250, 250, 250]));
+        v.set(Card::Error("x".into()), vec![]).unwrap();
+        v.settle();
+        let light = surface_px(&mut v);
+        assert!(light.alpha() < 255 && light.alpha() >= 220, "{light:?}");
+        assert!(light.red() > 240, "light screen gets the light surface: {light:?}");
+
+        let mut v = View::new(800, 600);
+        v.backdrop(screen(800, 600, [20, 24, 30]));
+        v.set(Card::Error("x".into()), vec![]).unwrap();
+        v.settle();
+        let dark = surface_px(&mut v);
+        assert!(dark.alpha() < 255 && dark.alpha() >= 220, "{dark:?}");
+        assert!(dark.red() < 40, "dark screen keeps the dark surface: {dark:?}");
+    }
+
+    #[test]
+    fn only_the_screen_under_the_card_decides() {
+        // Bright where the centred card sits, black elsewhere.
+        let mut px = Pixmap::new(800, 600).unwrap();
+        px.fill(tiny_skia::Color::BLACK);
+        let white = Paint { shader: tiny_skia::Shader::SolidColor(tiny_skia::Color::WHITE), ..Paint::default() };
+        px.fill_rect(tiny_skia::Rect::from_xywh(150.0, 0.0, 500.0, 400.0).unwrap(), &white, Transform::identity(), None);
+        assert_eq!(tok::Scheme::behind(luminance(&px, None)), tok::Scheme::Dark);
+        let mut v = View::new(800, 600);
+        v.backdrop(std::sync::Arc::new(px));
+        v.set(Card::Error("x".into()), vec![]).unwrap();
+        v.settle();
+        assert_eq!(v.light.value(), 1.0);
+    }
+
+    #[test]
+    fn a_scheme_change_between_turns_cross_fades_without_overshoot() {
+        let mut v = View::new(800, 600);
+        v.backdrop(screen(800, 600, [10, 10, 10]));
+        v.set(Card::Error("x".into()), vec![]).unwrap();
+        v.settle();
+        assert_eq!(v.light.value(), 0.0, "first card: no fade");
+        // Next turn's capture is bright.
+        v.backdrop(screen(800, 600, [255, 255, 255]));
+        v.set(Card::Thinking { question: "q".into(), progress: None }, vec![]).unwrap();
+        assert_eq!(v.light.value(), 0.0, "a visible card does not jump");
+        let mut t = 0.0;
+        while v.light.value() < 0.99 {
+            v.advance(1.0 / 60.0);
+            t += 1.0 / 60.0;
+            assert!(v.light.value() <= 1.0 + 1e-6, "cross-fade overshot");
+            assert!(t < 1.0, "cross-fade never finished");
+        }
+        assert!((0.15..0.6).contains(&t), "cross-fade took {t}s");
     }
 }
