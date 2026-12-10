@@ -34,6 +34,7 @@ pub fn render(opts: &RenderOptions) -> Result<usize, String> {
     std::fs::create_dir_all(&opts.out).map_err(|e| format!("{}: {e}", opts.out.display()))?;
 
     let mut view = View::new(shot.width(), shot.height());
+    view.backdrop(std::sync::Arc::new(shot.clone()));
     let dt = 1.0 / opts.fps as f64;
     let mut n = 0;
     let mut frame = shot.clone();
