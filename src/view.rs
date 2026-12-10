@@ -10,9 +10,9 @@ use openui_lang::parser::parse;
 use openui_native::node::esc;
 use openui_native::text::{fonts, Weight, FAMILY, TRACKING_EM};
 use openui_native::theme as tok;
-use openui_native::{paint_svg, NoTools, Surface};
+use openui_native::{motion, paint_svg, NoTools, Surface};
 use resvg::tiny_skia::{FilterQuality, IntRect, Pixmap, PixmapPaint, Transform};
-use weaver_motion::{Animated, SpringConfig};
+use weaver_motion::Animated;
 
 use crate::anchors::{self, Anchor, AnchorShape, Rect};
 use crate::library::{library, ANCHORS};
@@ -23,19 +23,6 @@ pub const CARD_W: f64 = 440.0;
 const GAP: f64 = 24.0;
 /// Seconds between one anchor appearing and the next.
 const ANCHOR_STAGGER: f64 = 0.18;
-
-/// Max's motion rule: things that move are springs of 150–400 ms; things
-/// that show progress (an arrow tracing, a box closing in) are slower and
-/// critically damped, so they never overshoot.
-fn ui_spring() -> SpringConfig {
-    SpringConfig::from_duration_bounce(0.3, 0.12).expect("constant spring is valid")
-}
-fn fade_spring() -> SpringConfig {
-    SpringConfig::from_duration_bounce(0.2, 0.0).expect("constant spring is valid")
-}
-fn progress_spring() -> SpringConfig {
-    SpringConfig::from_duration_bounce(0.75, 0.0).expect("constant spring is valid")
-}
 
 /// What the panel shows.
 #[derive(Clone, Debug, PartialEq)]
@@ -112,11 +99,11 @@ impl View {
             height,
             card: Card::None,
             panel: None,
-            card_h: Animated::resting(0.0, ui_spring()),
+            card_h: Animated::resting(0.0, motion::ui()),
             card_at: (0.0, 0.0),
-            card_alpha: Animated::resting(0.0, fade_spring()),
+            card_alpha: Animated::resting(0.0, motion::ui()),
             anchors: Vec::new(),
-            opacity: Animated::resting(1.0, fade_spring()),
+            opacity: Animated::resting(1.0, motion::ui()),
             clock: 0.0,
         }
     }
@@ -139,7 +126,7 @@ impl View {
                     next.push(d);
                 }
                 None => {
-                    next.push(Drawn { anchor, progress: Animated::new(0.0, 1.0, progress_spring()), delay: self.clock + fresh });
+                    next.push(Drawn { anchor, progress: Animated::new(0.0, 1.0, motion::progress()), delay: self.clock + fresh });
                     fresh += ANCHOR_STAGGER;
                 }
             }
@@ -180,7 +167,7 @@ impl View {
         let Some(panel) = &self.panel else { return };
         let h = panel.height().min(f64::from(self.height) - 2.0 * GAP);
         if self.card_alpha.target() == 0.0 {
-            self.card_h = Animated::resting(h, ui_spring());
+            self.card_h = Animated::resting(h, motion::ui());
         }
         self.card_h.set_target(h);
         self.card_alpha.set_target(1.0);
@@ -215,7 +202,7 @@ impl View {
             *a = Animated::resting(a.target(), a.config());
         }
         for d in &mut self.anchors {
-            d.progress = Animated::resting(1.0, progress_spring());
+            d.progress = Animated::resting(1.0, motion::progress());
             d.delay = 0.0;
         }
         if let Some(p) = &mut self.panel {
