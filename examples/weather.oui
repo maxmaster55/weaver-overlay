@@ -1,7 +1,7 @@
 root = Card([head, top, hourly, actions])
 head = CardHeader("Cairo, Egypt", "Thursday 14:00 · from wttr.in")
 top = Stack([now, days], "row", "l")
-now = Card([Stack([Icon("cloud-sun", 40), TextContent("24°C", "large-heavy")], "row", "m", "center"), TextContent("Partly cloudy · feels like 25°C", "small"), details], "sunk")
+now = Card([Stack([Icon("cloud-sun", null, 40), TextContent("24°C", "large-heavy")], "row", "m", "center"), TextContent("Partly cloudy · feels like 25°C", "small"), details], "sunk")
 details = TagBlock([Tag("High 27°C", null, "sm", "warning"), Tag("Low 16°C", null, "sm", "info"), Tag("Wind 14 km/h", null, "sm", "neutral"), Tag("Humidity 41%", null, "sm", "neutral")])
 days = Table([Col("Day", ["Fri", "Sat", "Sun"]), Col("Sky", ["Sunny", "Clear", "Windy"]), Col("High / Low", ["28° / 17°", "29° / 18°", "25° / 15°"])])
 hourly = LineChart(["15:00", "18:00", "21:00", "00:00", "03:00"], [Series("°C", [25, 22, 19, 17, 16])])

@@ -92,6 +92,9 @@ enum Cmd {
         question: String,
         #[arg(long, default_value_t = 2.0)]
         hold: f64,
+        /// Show the overlay's own card instead: prompt, permit or error.
+        #[arg(long)]
+        card: Option<String>,
     },
 }
 
@@ -166,6 +169,7 @@ fn run(cli: Cli) -> Result<(), String> {
             chars_per_frame,
             question,
             hold,
+            card,
         } => {
             let opts = RenderOptions {
                 screenshot,
@@ -175,6 +179,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 chars_per_frame,
                 question,
                 hold,
+                card,
             };
             let n = headless::render(&opts)?;
             println!("wrote {n} frames to {}", out.display());

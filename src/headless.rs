@@ -19,6 +19,24 @@ pub struct RenderOptions {
     pub question: String,
     /// Seconds to hold the finished overlay.
     pub hold: f64,
+    /// Show one of the overlay's own cards instead of playing a reply:
+    /// `prompt`, `permit` (the reply file is the command) or `error` (the
+    /// reply file is the failure message).
+    pub card: Option<String>,
+}
+
+/// The overlay's own card `kind`, with `text` from the reply file.
+fn own_card(kind: &str, text: &str, question: &str) -> Result<Card, String> {
+    let text = text.trim();
+    Ok(match kind {
+        "prompt" => Card::Prompt { input: String::new(), question: None, selection: false },
+        "permit" => {
+            let action = crate::actions::PcAction::Run { cmd: text.to_owned(), cwd: None, why: None };
+            Card::Permit { action: action.describe(), detail: action.detail() }
+        }
+        "error" => Card::Error { message: text.to_owned(), retry: Some(question.to_owned()) },
+        other => return Err(format!("--card {other}: expected prompt, permit or error")),
+    })
 }
 
 pub fn load_png(path: &Path) -> Result<Pixmap, String> {
@@ -49,6 +67,14 @@ pub fn render(opts: &RenderOptions) -> Result<usize, String> {
         Ok(())
     };
 
+    if let Some(kind) = &opts.card {
+        view.set(own_card(kind, &reply, &opts.question)?, vec![])?;
+        for _ in 0..((opts.hold + 0.5) * opts.fps as f64) as u32 {
+            view.advance(dt);
+            write(&mut view)?;
+        }
+        return Ok(n);
+    }
     // The thinking card, as the live overlay shows before the first token.
     view.set(
         Card::Thinking {
@@ -70,7 +96,14 @@ pub fn render(opts: &RenderOptions) -> Result<usize, String> {
         view.advance(dt);
         write(&mut view)?;
     }
-    view.show_reply(source.finish()?, true)?;
+    // As live: a reply that cannot be drawn becomes the plain error card.
+    match source.finish() {
+        Ok(result) => view.show_reply(result, true)?,
+        Err(e) => {
+            eprintln!("weaver-overlay: {e}");
+            view.set(Card::Error { message: format!("the model's reply is not valid OpenUI Lang: {e}"), retry: Some(opts.question.clone()) }, vec![])?
+        }
+    }
     let mut settle = 0;
     while view.advance(dt) && settle < opts.fps * 5 {
         write(&mut view)?;
@@ -110,6 +143,7 @@ mod tests {
             chars_per_frame: 40,
             question: "q".into(),
             hold: 0.2,
+            card: None,
         })
         .unwrap();
         assert!(n > 10);

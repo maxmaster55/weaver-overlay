@@ -435,8 +435,11 @@ impl View {
     }
 
     /// The widest a card may get on this screen.
+    // Not `clamp`: on a screen narrower than the card, the screen wins.
+    #[allow(clippy::manual_clamp)]
     fn widest(&self) -> f64 {
-        (f64::from(self.width) * WIDE_SHARE).min(WIDE_MAX).max(CARD_W).min(f64::from(self.width) - 2.0 * GAP)
+        let share = (f64::from(self.width) * WIDE_SHARE).min(WIDE_MAX);
+        share.max(CARD_W).min(f64::from(self.width) - 2.0 * GAP)
     }
 
     /// Pick the panel's width for what it shows now. The overlay's own cards
@@ -1071,5 +1074,39 @@ mod tests {
             assert!(t < 1.0, "cross-fade never finished");
         }
         assert!((0.15..0.6).contains(&t), "cross-fade took {t}s");
+    }
+
+    #[test]
+    fn width_stays_compact_for_short_cards_and_widens_tall_ones() {
+        // Text reflowing: height ~ area / width.
+        assert_eq!(choose_width(|_| 200.0, CARD_W, 960.0), CARD_W);
+        let tall = choose_width(|w| 400_000.0 / w, CARD_W, 960.0);
+        assert!(tall > CARD_W && 400_000.0 / tall <= TALL * tall + 1.0, "{tall}");
+        assert!(choose_width(|w| 4_000_000.0 / w, CARD_W, 960.0) <= 960.0);
+        // Content that does not get shorter when wider stays compact.
+        assert_eq!(choose_width(|_| 2000.0, CARD_W, 960.0), CARD_W);
+    }
+
+    #[test]
+    fn a_reply_that_cannot_be_parsed_never_shows_its_source() {
+        let message = "the model's reply is not valid OpenUI Lang: Mutation run_command in `next = Mutation(\"run_command\", {cmd: \"ls\"})`";
+        let card = Card::Error { message: message.into(), retry: Some("weather?".into()) };
+        let src = card.source().expect("error card has source");
+        assert!(src.contains("Couldn't draw that answer"), "{src}");
+        assert!(src.contains("@ToAssistant(\"weather?\")"), "{src}");
+        for raw in ["Mutation", "run_command", "cmd:", "OpenUI Lang"] {
+            assert!(!src.contains(raw), "{raw} leaked: {src}");
+        }
+        let (_, json) = friendly(r#"{"error":{"message":"rate limited"}}"#);
+        assert!(!json.contains('{'), "{json}");
+    }
+
+    #[test]
+    fn long_commands_wrap_and_stop_at_six_lines() {
+        let cmd = "curl -s 'https://api.example.com/v1/forecast?latitude=30.04&longitude=31.23&hourly=temperature_2m,wind&daily=sunrise,sunset' | jq . ".repeat(4);
+        let block = code_block(&cmd, CODE_COLS, CODE_LINES);
+        assert_eq!(block.lines().count(), CODE_LINES);
+        assert!(block.lines().all(|l| l.chars().count() <= CODE_COLS));
+        assert!(block.ends_with('…'));
     }
 }
