@@ -1,0 +1,170 @@
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use clap::{Parser, Subcommand};
+
+use weaver_overlay::backend::Kind;
+use weaver_overlay::daemon::{self, Daemon, DaemonOptions, Replies, Request};
+use weaver_overlay::headless::{self, RenderOptions};
+use weaver_overlay::model::ModelConfig;
+use weaver_overlay::source::Format;
+
+/// A generative-UI assistant drawn over your desktop.
+#[derive(Parser)]
+#[command(version)]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Run the overlay (keep it running; trigger it with `ask` or the hotkey).
+    Daemon {
+        /// Display backend; default: wayland if WAYLAND_DISPLAY is set, else x11.
+        #[arg(long, value_enum)]
+        backend: Option<Kind>,
+        /// Global hotkey (X11 only; on Wayland bind `weaver-overlay ask` in the compositor).
+        #[arg(long, default_value = "Super+slash")]
+        hotkey: String,
+        /// Capture with a command instead of the backend, e.g. on KDE:
+        /// 'spectacle -b -n -f -o {out}'. `{out}` is the PNG path to write.
+        #[arg(long)]
+        capture_cmd: Option<String>,
+        /// Stream this reply file instead of calling the model (demo/testing).
+        #[arg(long)]
+        canned_reply: Option<PathBuf>,
+        /// Speed of --canned-reply, in characters per second.
+        #[arg(long, default_value_t = 900)]
+        canned_rate: usize,
+        #[arg(long)]
+        socket: Option<PathBuf>,
+    },
+    /// Trigger the overlay: ask a question, or open the prompt.
+    Ask {
+        question: Vec<String>,
+        #[arg(long)]
+        socket: Option<PathBuf>,
+    },
+    /// Close the overlay.
+    Dismiss {
+        #[arg(long)]
+        socket: Option<PathBuf>,
+    },
+    /// Stop the daemon.
+    Quit {
+        #[arg(long)]
+        socket: Option<PathBuf>,
+    },
+    /// Save a screenshot of the screen as it looks now.
+    Snap {
+        out: PathBuf,
+        #[arg(long, value_enum)]
+        backend: Option<Kind>,
+        #[arg(long)]
+        capture_cmd: Option<String>,
+    },
+    /// Check that the backend starts on this desktop.
+    Check {
+        #[arg(long, value_enum)]
+        backend: Option<Kind>,
+    },
+    /// Print the system prompt sent to the model.
+    Prompt {
+        #[arg(long, default_value_t = 1920)]
+        width: u32,
+        #[arg(long, default_value_t = 1080)]
+        height: u32,
+    },
+    /// Play a reply over a screenshot without a display; writes PNG frames.
+    Render {
+        #[arg(long)]
+        screenshot: PathBuf,
+        /// A .json (weaver_ui) or .oui (OpenUI Lang, `openui` feature) reply.
+        #[arg(long)]
+        reply: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long, default_value_t = 30)]
+        fps: u32,
+        #[arg(long, default_value_t = 24)]
+        chars_per_frame: usize,
+        #[arg(long, default_value = "How do I change the display scale?")]
+        question: String,
+        #[arg(long, default_value_t = 2.0)]
+        hold: f64,
+    },
+}
+
+fn backend_kind(explicit: Option<Kind>) -> Result<Kind, String> {
+    match explicit {
+        Some(k) => Ok(k),
+        None => Kind::detect(
+            std::env::var("WAYLAND_DISPLAY").ok().as_deref(),
+            std::env::var("DISPLAY").ok().as_deref(),
+        ),
+    }
+}
+
+fn reply_format() -> Format {
+    if cfg!(feature = "openui") {
+        Format::OpenUi
+    } else {
+        Format::WeaverJson
+    }
+}
+
+fn run(cli: Cli) -> Result<(), String> {
+    match cli.cmd {
+        Cmd::Daemon { backend, hotkey, capture_cmd, canned_reply, canned_rate, socket } => {
+            let kind = backend_kind(backend)?;
+            let replies = match canned_reply {
+                Some(path) => Replies::Canned { path, chars_per_sec: canned_rate },
+                None => Replies::Model(ModelConfig::from_env()?),
+            };
+            let opts = DaemonOptions {
+                backend: kind,
+                hotkey: (kind == Kind::X11).then_some(hotkey),
+                capture_cmd,
+                socket: daemon::socket_path(socket.as_deref())?,
+                replies,
+                format: reply_format(),
+            };
+            let mut d = Daemon::start(opts)?;
+            eprintln!("{}", d.describe());
+            d.run()
+        }
+        Cmd::Ask { question, socket } => {
+            let q = question.join(" ");
+            let req = Request::Ask(Some(q).filter(|q| !q.trim().is_empty()));
+            daemon::send(&daemon::socket_path(socket.as_deref())?, &req)
+        }
+        Cmd::Dismiss { socket } => daemon::send(&daemon::socket_path(socket.as_deref())?, &Request::Dismiss),
+        Cmd::Quit { socket } => daemon::send(&daemon::socket_path(socket.as_deref())?, &Request::Quit),
+        Cmd::Snap { out, backend, capture_cmd } => daemon::snap(backend_kind(backend)?, capture_cmd.as_deref(), &out),
+        Cmd::Check { backend } => {
+            println!("{}", daemon::check(backend_kind(backend)?)?);
+            Ok(())
+        }
+        Cmd::Prompt { width, height } => {
+            println!("{}", weaver_overlay::model::system_prompt(width, height));
+            Ok(())
+        }
+        Cmd::Render { screenshot, reply, out, fps, chars_per_frame, question, hold } => {
+            let opts = RenderOptions { screenshot, reply, out: out.clone(), fps, chars_per_frame, question, hold };
+            let n = headless::render(&opts)?;
+            println!("wrote {n} frames to {}", out.display());
+            Ok(())
+        }
+    }
+}
+
+fn main() -> ExitCode {
+    match run(Cli::parse()) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("weaver-overlay: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}

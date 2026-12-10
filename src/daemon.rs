@@ -1,0 +1,527 @@
+//! The running overlay: owns the backend, the [`View`] and the state, and
+//! turns [`Effect`]s into backend calls, captures and model requests.
+//!
+//! One thread waits on the display, the control socket and a wake pipe. Model
+//! requests run on their own thread and report back through a channel.
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use rustix::event::{poll, PollFd, PollFlags, Timespec};
+
+use crate::anchors::Rect;
+use crate::backend::{self, Backend, Input, Trigger};
+use crate::machine::{reduce, Effect, Event, Key, Keyboard, State, Turn};
+use crate::model::{self, ModelConfig};
+use crate::source::{Format, UiSource};
+use crate::view::{Card, Press, View};
+
+/// Where `ask` finds the daemon.
+pub fn socket_path(explicit: Option<&Path>) -> Result<PathBuf, String> {
+    if let Some(p) = explicit {
+        return Ok(p.to_owned());
+    }
+    let dir = std::env::var_os("XDG_RUNTIME_DIR")
+        .ok_or("XDG_RUNTIME_DIR is not set; pass --socket to choose where the daemon listens")?;
+    Ok(PathBuf::from(dir).join("weaver-overlay.sock"))
+}
+
+/// A request on the control socket (one line each way).
+#[derive(Clone, Debug, PartialEq)]
+pub enum Request {
+    /// Capture and ask; no question opens the prompt.
+    Ask(Option<String>),
+    Dismiss,
+    Quit,
+}
+
+impl Request {
+    pub fn encode(&self) -> String {
+        match self {
+            Request::Ask(None) => "ask".into(),
+            Request::Ask(Some(q)) => format!("ask {}", q.replace('\n', " ")),
+            Request::Dismiss => "dismiss".into(),
+            Request::Quit => "quit".into(),
+        }
+    }
+
+    pub fn decode(line: &str) -> Result<Request, String> {
+        let line = line.trim_end_matches(['\r', '\n']);
+        match line.split_once(' ') {
+            _ if line == "ask" => Ok(Request::Ask(None)),
+            Some(("ask", q)) => Ok(Request::Ask(Some(q.to_owned()).filter(|q| !q.trim().is_empty()))),
+            _ if line == "dismiss" => Ok(Request::Dismiss),
+            _ if line == "quit" => Ok(Request::Quit),
+            _ => Err(format!("unknown request `{line}`")),
+        }
+    }
+}
+
+/// Send `req` to a running daemon and wait for its answer.
+pub fn send(socket: &Path, req: &Request) -> Result<(), String> {
+    let mut s = UnixStream::connect(socket).map_err(|e| {
+        format!("no weaver-overlay daemon at {} ({e}); start one with `weaver-overlay daemon`", socket.display())
+    })?;
+    writeln!(s, "{}", req.encode()).map_err(|e| format!("{}: {e}", socket.display()))?;
+    let mut answer = String::new();
+    BufReader::new(s).read_line(&mut answer).map_err(|e| format!("{}: {e}", socket.display()))?;
+    match answer.trim_end() {
+        "ok" => Ok(()),
+        other => Err(format!("daemon: {}", other.strip_prefix("error: ").unwrap_or(other))),
+    }
+}
+
+/// Where replies come from.
+pub enum Replies {
+    Model(ModelConfig),
+    /// Stream a canned reply file at `chars_per_sec`: for trying the overlay
+    /// without a model (and for live tests).
+    Canned { path: PathBuf, chars_per_sec: usize },
+}
+
+pub struct DaemonOptions {
+    pub backend: backend::Kind,
+    pub hotkey: Option<String>,
+    pub capture_cmd: Option<String>,
+    pub socket: PathBuf,
+    pub replies: Replies,
+    pub format: Format,
+}
+
+enum ModelMsg {
+    Token(String),
+    Done,
+    Failed(String),
+}
+
+struct Request2 {
+    generation: u64,
+    cancel: Arc<AtomicBool>,
+}
+
+pub struct Daemon {
+    backend: Box<dyn Backend>,
+    view: View,
+    state: State,
+    visible: bool,
+    keyboard: Keyboard,
+    source: Option<Box<dyn UiSource>>,
+    request: Option<Request2>,
+    generation: u64,
+    tx: Sender<(u64, ModelMsg)>,
+    rx: Receiver<(u64, ModelMsg)>,
+    wake_tx: UnixStream,
+    wake_rx: UnixStream,
+    listener: UnixListener,
+    socket: PathBuf,
+    opts: DaemonOptions,
+    last_bounds: Option<Rect>,
+    dirty: bool,
+    quit: bool,
+}
+
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.socket);
+    }
+}
+
+impl Daemon {
+    pub fn start(opts: DaemonOptions) -> Result<Daemon, String> {
+        if UnixStream::connect(&opts.socket).is_ok() {
+            return Err(format!("a weaver-overlay daemon is already listening on {}", opts.socket.display()));
+        }
+        // A socket file nobody answers on is left over from a crash.
+        let _ = std::fs::remove_file(&opts.socket);
+        let listener =
+            UnixListener::bind(&opts.socket).map_err(|e| format!("cannot listen on {}: {e}", opts.socket.display()))?;
+        listener.set_nonblocking(true).map_err(|e| e.to_string())?;
+        let backend = backend::open(opts.backend, opts.hotkey.as_deref(), opts.capture_cmd.is_some())?;
+        let (w, h) = backend.size();
+        let (tx, rx) = channel();
+        let (wake_tx, wake_rx) = UnixStream::pair().map_err(|e| e.to_string())?;
+        wake_rx.set_nonblocking(true).map_err(|e| e.to_string())?;
+        Ok(Daemon {
+            view: View::new(w, h),
+            backend,
+            state: State::Idle,
+            visible: false,
+            keyboard: Keyboard::OnDemand,
+            source: None,
+            request: None,
+            generation: 0,
+            tx,
+            rx,
+            wake_tx,
+            wake_rx,
+            listener,
+            socket: opts.socket.clone(),
+            opts,
+            last_bounds: None,
+            dirty: false,
+            quit: false,
+        })
+    }
+
+    pub fn describe(&self) -> String {
+        let (w, h) = self.backend.size();
+        let trigger = match self.backend.trigger() {
+            Trigger::Hotkey(k) => format!("hotkey {k} or `weaver-overlay ask`"),
+            Trigger::External => "`weaver-overlay ask` (bind it in your compositor)".into(),
+        };
+        format!("weaver-overlay: {} backend, {w}x{h}, socket {}, trigger: {trigger}", self.backend.name(), self.socket.display())
+    }
+
+    pub fn run(&mut self) -> Result<(), String> {
+        let frame = Duration::from_micros(16_667);
+        let mut last = Instant::now();
+        while !self.quit {
+            self.backend.flush()?;
+            let animating = self.visible && self.dirty;
+            let timeout = animating.then_some(Timespec { tv_sec: 0, tv_nsec: frame.as_nanos() as i64 });
+            let mut fds = [
+                PollFd::from_borrowed_fd(self.backend.fd(), PollFlags::IN),
+                PollFd::new(&self.listener, PollFlags::IN),
+                PollFd::new(&self.wake_rx, PollFlags::IN),
+            ];
+            match poll(&mut fds, timeout.as_ref()) {
+                Ok(_) | Err(rustix::io::Errno::INTR) => {}
+                Err(e) => return Err(format!("poll: {e}")),
+            }
+            for input in self.backend.dispatch()? {
+                self.on_input(input)?;
+            }
+            self.accept()?;
+            self.drain_wake();
+            while let Ok((generation, msg)) = self.rx.try_recv() {
+                self.on_model(generation, msg)?;
+            }
+            let now = Instant::now();
+            let dt = (now - last).as_secs_f64().min(0.1);
+            last = now;
+            self.tick(dt)?;
+        }
+        Ok(())
+    }
+
+    fn drain_wake(&mut self) {
+        let mut buf = [0u8; 64];
+        while matches!(self.wake_rx.read(&mut buf), Ok(n) if n > 0) {}
+    }
+
+    fn accept(&mut self) -> Result<(), String> {
+        loop {
+            let (stream, _) = match self.listener.accept() {
+                Ok(c) => c,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return Ok(()),
+                Err(e) => return Err(format!("control socket: {e}")),
+            };
+            // Clients write one short line right away; don't let a stuck one
+            // freeze the overlay.
+            stream.set_read_timeout(Some(Duration::from_millis(500))).map_err(|e| e.to_string())?;
+            let mut line = String::new();
+            let mut reader = BufReader::new(&stream);
+            let answer = match reader.read_line(&mut line).map_err(|e| e.to_string()).and_then(|_| Request::decode(&line)) {
+                Ok(req) => {
+                    self.on_request(req)?;
+                    "ok".to_owned()
+                }
+                Err(e) => format!("error: {e}"),
+            };
+            let _ = writeln!(&stream, "{answer}");
+        }
+    }
+
+    fn on_request(&mut self, req: Request) -> Result<(), String> {
+        match req {
+            Request::Ask(question) => self.event(Event::Trigger { question }),
+            Request::Dismiss => self.event(Event::Key(Key::Escape)),
+            Request::Quit => {
+                self.quit = true;
+                Ok(())
+            }
+        }
+    }
+
+    fn on_input(&mut self, input: Input) -> Result<(), String> {
+        match input {
+            Input::Hotkey => self.event(Event::Trigger { question: None }),
+            Input::Key(k) => self.event(Event::Key(k)),
+            Input::Press { x, y } => match self.view.press_at(x, y) {
+                Ok(Press::ToAssistant(message)) => self.event(Event::Pressed { message }),
+                Ok(Press::Card | Press::Outside) => {
+                    self.dirty = true;
+                    Ok(())
+                }
+                Err(e) => self.event(Event::Fail(e)),
+            },
+        }
+    }
+
+    fn on_model(&mut self, generation: u64, msg: ModelMsg) -> Result<(), String> {
+        // A cancelled request may still deliver what it had already read.
+        if self.request.as_ref().map(|r| r.generation) != Some(generation) {
+            return Ok(());
+        }
+        match msg {
+            ModelMsg::Token(t) => self.event(Event::Token(t)),
+            ModelMsg::Done => {
+                self.request = None;
+                self.event(Event::Done)
+            }
+            ModelMsg::Failed(e) => {
+                self.request = None;
+                self.event(Event::AskFailed(e))
+            }
+        }
+    }
+
+    /// Feed an event through `reduce` and run what it asks for.
+    fn event(&mut self, event: Event) -> Result<(), String> {
+        let mut queue = vec![event];
+        while let Some(event) = queue.pop() {
+            let token = match &event {
+                Event::Token(t) => Some(t.clone()),
+                _ => None,
+            };
+            let state = std::mem::replace(&mut self.state, State::Idle);
+            let (state, effects) = reduce(state, event);
+            self.state = state;
+            if let Some(t) = token {
+                self.on_token(&t);
+            }
+            for effect in effects {
+                if let Some(next) = self.run_effect(effect)? {
+                    queue.push(next);
+                }
+            }
+            self.sync_view();
+        }
+        Ok(())
+    }
+
+    fn on_token(&mut self, t: &str) {
+        if !matches!(self.state, State::Streaming { .. }) {
+            return;
+        }
+        if let Some(source) = self.source.as_mut() {
+            if let Some(doc) = source.push(t) {
+                if let Err(e) = self.view.show_reply(&doc) {
+                    eprintln!("weaver-overlay: partial reply not drawable yet: {e}");
+                }
+            }
+        }
+    }
+
+    /// Run one effect; a capture produces the next event.
+    fn run_effect(&mut self, effect: Effect) -> Result<Option<Event>, String> {
+        match effect {
+            Effect::HideOverlay => {
+                if self.visible {
+                    self.backend.hide()?;
+                    self.visible = false;
+                    self.last_bounds = None;
+                }
+                Ok(None)
+            }
+            Effect::Capture => {
+                let shot = match &self.opts.capture_cmd {
+                    Some(cmd) => backend::capture_with(cmd),
+                    None => self.backend.capture(),
+                };
+                Ok(Some(match shot {
+                    Ok(px) if (px.width(), px.height()) == self.backend.size() => Event::Captured(Arc::new(px)),
+                    Ok(px) => Event::CaptureFailed(format!(
+                        "the capture is {}x{} but the overlay is {:?}",
+                        px.width(),
+                        px.height(),
+                        self.backend.size()
+                    )),
+                    Err(e) => Event::CaptureFailed(e),
+                }))
+            }
+            Effect::ShowOverlay(keyboard) => {
+                self.backend.show(keyboard)?;
+                self.visible = true;
+                self.keyboard = keyboard;
+                self.dirty = true;
+                Ok(None)
+            }
+            Effect::Ask { turns } => {
+                self.source = Some(self.opts.format.source()?);
+                self.spawn_request(turns);
+                Ok(None)
+            }
+            Effect::CancelAsk => {
+                if let Some(r) = self.request.take() {
+                    r.cancel.store(true, Ordering::Relaxed);
+                }
+                self.source = None;
+                Ok(None)
+            }
+            Effect::FadeOut => {
+                self.view.fade_out();
+                self.dirty = true;
+                Ok(None)
+            }
+        }
+    }
+
+    fn spawn_request(&mut self, turns: Vec<Turn>) {
+        self.generation += 1;
+        let generation = self.generation;
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.request = Some(Request2 { generation, cancel: cancel.clone() });
+        let tx = self.tx.clone();
+        let wake = Arc::new(self.wake_tx.try_clone().expect("dup of a socketpair end"));
+        let send = move |m: ModelMsg| {
+            let _ = tx.send((generation, m));
+            let _ = (&*wake).write(&[1]);
+        };
+        let (w, h) = self.backend.size();
+        let job: Box<dyn FnOnce() -> Result<(), String> + Send> = match &self.opts.replies {
+            Replies::Model(cfg) => {
+                let cfg = cfg.clone();
+                let send = send.clone();
+                let cancel = cancel.clone();
+                Box::new(move || {
+                    let body = model::request_body(&cfg, &turns, w, h)?;
+                    model::stream(&cfg, &body, &cancel, |t| send(ModelMsg::Token(t)))?;
+                    Ok(())
+                })
+            }
+            Replies::Canned { path, chars_per_sec } => {
+                let (path, rate) = (path.clone(), (*chars_per_sec).max(1));
+                let send = send.clone();
+                let cancel = cancel.clone();
+                Box::new(move || {
+                    let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+                    // A model takes a moment before the first token.
+                    std::thread::sleep(Duration::from_millis(700));
+                    let chars: Vec<char> = text.chars().collect();
+                    let per_tick = (rate / 30).max(1);
+                    for chunk in chars.chunks(per_tick) {
+                        if cancel.load(Ordering::Relaxed) {
+                            return Ok(());
+                        }
+                        send(ModelMsg::Token(chunk.iter().collect()));
+                        std::thread::sleep(Duration::from_millis(33));
+                    }
+                    Ok(())
+                })
+            }
+        };
+        std::thread::spawn(move || match job() {
+            Ok(()) if cancel.load(Ordering::Relaxed) => {}
+            Ok(()) => send(ModelMsg::Done),
+            Err(e) => send(ModelMsg::Failed(e)),
+        });
+    }
+
+    /// Make the view show the state.
+    fn sync_view(&mut self) {
+        self.dirty = true;
+        let set_err = |view: &mut View, msg: String| view.set(Card::Error(msg), vec![]);
+        match &self.state {
+            State::Idle | State::Capturing { .. } | State::Dismissing => {}
+            State::Interacting { input, turns, .. } => {
+                let question = (!turns.is_empty()).then(|| self.state.question().map(str::to_owned)).flatten();
+                self.view.set(Card::Prompt { input: input.clone(), question }, vec![]);
+            }
+            State::Asking { .. } => {
+                let q = self.state.question().unwrap_or_default().to_owned();
+                self.view.set(Card::Thinking { question: q }, vec![]);
+            }
+            State::Streaming { .. } => {}
+            State::Showing { .. } => {
+                if let Some(source) = self.source.take() {
+                    match source.finish() {
+                        Ok(doc) => {
+                            if let Err(e) = self.view.show_reply(&doc) {
+                                set_err(&mut self.view, e);
+                            }
+                        }
+                        Err(e) => set_err(&mut self.view, format!("the model's reply is not a valid document: {e}")),
+                    }
+                }
+            }
+            State::Error { message } => {
+                eprintln!("weaver-overlay: {message}");
+                set_err(&mut self.view, message.clone());
+            }
+        }
+    }
+
+    fn tick(&mut self, dt: f64) -> Result<(), String> {
+        if !self.visible || !self.dirty {
+            return Ok(());
+        }
+        let moving = self.view.advance(dt);
+        if matches!(self.state, State::Dismissing) && self.view.faded_out() {
+            self.present()?;
+            return self.event(Event::FadedOut);
+        }
+        self.present()?;
+        self.dirty = moving;
+        Ok(())
+    }
+
+    fn present(&mut self) -> Result<(), String> {
+        let frame = self.view.frame()?;
+        let now = self.view.bounds();
+        let damage = match (self.last_bounds, now) {
+            (Some(a), Some(b)) => a.union(&b),
+            (a, b) => a.or(b).unwrap_or(Rect { x: 0.0, y: 0.0, w: 1.0, h: 1.0 }),
+        };
+        self.last_bounds = now;
+        self.backend.present(&frame, damage, &self.view.input_rects())
+    }
+}
+
+/// `weaver-overlay snap`: write what the screen shows now (overlay included,
+/// on backends whose capture sees it).
+pub fn snap(kind: backend::Kind, capture_cmd: Option<&str>, out: &Path) -> Result<(), String> {
+    let shot = match capture_cmd {
+        Some(cmd) => backend::capture_with(cmd)?,
+        None => backend::open(kind, None, false)?.capture()?,
+    };
+    shot.save_png(out).map_err(|e| format!("{}: {e}", out.display()))
+}
+
+/// `weaver-overlay check`: does the backend start, and what does it offer?
+pub fn check(kind: backend::Kind) -> Result<String, String> {
+    let b = backend::open(kind, None, false)?;
+    let (w, h) = b.size();
+    Ok(format!("{} backend OK: {w}x{h}, overlay + input region + capture available", b.name()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn requests_round_trip() {
+        for r in [Request::Ask(None), Request::Ask(Some("where is wifi?".into())), Request::Dismiss, Request::Quit] {
+            assert_eq!(Request::decode(&r.encode()), Ok(r));
+        }
+        assert_eq!(Request::decode("ask   "), Ok(Request::Ask(None)));
+        assert_eq!(Request::Ask(Some("a\nb".into())).encode(), "ask a b");
+        assert!(Request::decode("reboot").is_err());
+    }
+
+    #[test]
+    fn ask_without_daemon_says_how_to_start_one() {
+        let e = send(Path::new("/nonexistent/weaver.sock"), &Request::Dismiss).unwrap_err();
+        assert!(e.contains("weaver-overlay daemon"), "{e}");
+    }
+
+    #[test]
+    fn socket_path_honours_explicit() {
+        assert_eq!(socket_path(Some(Path::new("/x/s"))).unwrap(), PathBuf::from("/x/s"));
+    }
+}
