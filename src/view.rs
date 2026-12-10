@@ -1,17 +1,18 @@
 //! What the overlay draws: anchors on top of the screen, the reply panel next
 //! to them (or the prompt), all faded together. One [`View`] per overlay; it
-//! owns every animation and produces a premultiplied RGBA frame plus the
-//! rectangles that should take the pointer. The panel is an openui-native
+//! owns every animation and keeps a premultiplied RGBA frame, redrawn only
+//! where something changed, plus the rectangles that should take the pointer. The panel is an openui-native
 //! [`Surface`], so the prompt, errors and replies all look like OpenUI.
 
 use std::fmt::Write as _;
 
-use openui_lang::parser::parse;
+use openui_lang::parser::{parse, ParseResult};
+use openui_lang::runtime::Runtime;
 use openui_native::node::esc;
 use openui_native::text::{fonts, Weight, FAMILY, TRACKING_EM};
 use openui_native::theme as tok;
 use openui_native::{motion, paint_svg, NoTools, Surface};
-use resvg::tiny_skia::{FilterQuality, IntRect, Pixmap, PixmapPaint, Transform};
+use resvg::tiny_skia::{self, BlendMode, FilterQuality, Paint, Pattern, Pixmap, PixmapMut, SpreadMode, Transform};
 use weaver_motion::Animated;
 
 use crate::anchors::{self, Anchor, AnchorShape, Rect};
@@ -32,8 +33,8 @@ pub enum Card {
     Prompt { input: String, question: Option<String> },
     /// Waiting for the first token.
     Thinking { question: String },
-    /// A reply (streaming or complete), as OpenUI Lang.
-    Reply(String),
+    /// A reply (streaming or complete); its parse goes straight to the panel.
+    Reply,
     Error(String),
 }
 
@@ -43,12 +44,12 @@ fn lit(s: &str) -> String {
 }
 
 impl Card {
-    /// Every card is OpenUI Lang, so all of them look like OpenUI.
+    /// The overlay's own cards are OpenUI Lang too, so all of them look like
+    /// OpenUI. Replies arrive already parsed.
     fn source(&self) -> Option<String> {
         let hint = |t: &str| format!("TextContent({}, \"small\")", lit(t));
         match self {
-            Card::None => None,
-            Card::Reply(text) => Some(text.clone()),
+            Card::None | Card::Reply => None,
             Card::Prompt { input, question } => {
                 let sub = question.as_deref().map_or("null".into(), |q| lit(&format!("Follow-up to: {q}")));
                 let value = if input.is_empty() { String::new() } else { format!("{input}▏") };
@@ -90,6 +91,10 @@ pub struct View {
     anchors: Vec<Drawn>,
     opacity: Animated<f64>,
     clock: f64,
+    /// The overlay's own frame, kept between presents.
+    frame: Pixmap,
+    /// What `frame` shows outside transparency, to clear next time.
+    drawn: Option<Rect>,
 }
 
 impl View {
@@ -105,6 +110,8 @@ impl View {
             anchors: Vec::new(),
             opacity: Animated::resting(1.0, motion::ui()),
             clock: 0.0,
+            frame: Pixmap::new(width, height).expect("screen size is non-zero"),
+            drawn: None,
         }
     }
 
@@ -112,9 +119,30 @@ impl View {
         (self.width, self.height)
     }
 
-    /// Show `card` with `anchors`. Anchors already on screen keep their
-    /// animation; new ones enter one after another.
+    /// Show one of the overlay's own cards (not a reply) with `anchors`.
     pub fn set(&mut self, card: Card, anchors: Vec<Anchor>) -> Result<(), String> {
+        let result = card.source().map(|text| parse(&text, library()));
+        self.show(card, result, anchors)
+    }
+
+    /// Show a reply's newest parse. `complete` is for the finished reply:
+    /// partial anchors are errors then, instead of waiting for more text.
+    pub fn show_reply(&mut self, result: ParseResult, complete: bool) -> Result<(), String> {
+        let lib = library();
+        let tree = Runtime::mount(result.clone(), lib, &[], &mut NoTools).tree();
+        let (anchors, panel) = match &tree {
+            Some(root) => anchors::split(root, complete)?,
+            None => (Vec::new(), false),
+        };
+        match panel {
+            true => self.show(Card::Reply, Some(result), anchors),
+            false => self.show(Card::None, None, anchors),
+        }
+    }
+
+    /// Anchors already on screen keep their animation; new ones enter one
+    /// after another.
+    fn show(&mut self, card: Card, result: Option<ParseResult>, anchors: Vec<Anchor>) -> Result<(), String> {
         self.opacity.set_target(1.0);
         let mut next = Vec::with_capacity(anchors.len());
         let mut fresh = 0.0;
@@ -132,28 +160,27 @@ impl View {
             }
         }
         self.anchors = next;
-
-        if card != self.card {
-            self.load(&card)?;
+        // A growing reply updates its panel; the overlay's own cards only change when they differ.
+        if card == Card::Reply || card != self.card {
+            self.load(&card, result)?;
             self.card = card;
         }
         self.card_at = self.place_card();
         Ok(())
     }
 
-    /// Point the panel at `card`'s source. A reply that grows keeps its
-    /// surface, so what is already shown keeps its springs and user input.
-    fn load(&mut self, card: &Card) -> Result<(), String> {
-        let Some(text) = card.source() else {
+    /// Point the panel at `result`. A reply that grows keeps its surface, so
+    /// what is already shown keeps its springs and user input.
+    fn load(&mut self, card: &Card, result: Option<ParseResult>) -> Result<(), String> {
+        let Some(result) = result else {
             self.card_alpha.set_target(0.0);
             return Ok(());
         };
-        let result = parse(&text, library());
-        match (&mut self.panel, matches!((&self.card, card), (Card::Reply(_), Card::Reply(_)))) {
-            (Some(panel), true) => panel.update(result),
+        match (&mut self.panel, (&self.card, card)) {
+            (Some(panel), (Card::Reply, Card::Reply)) => panel.update(result),
             _ => {
                 // Only replies stream in; the overlay's own cards appear whole.
-                let animate = matches!(card, Card::Reply(_));
+                let animate = *card == Card::Reply;
                 let mut panel = Surface::new(library(), result, CARD_W, Box::new(NoTools), animate)?;
                 panel.hosting(ANCHORS);
                 self.panel = Some(panel);
@@ -171,19 +198,6 @@ impl View {
         }
         self.card_h.set_target(h);
         self.card_alpha.set_target(1.0);
-    }
-
-    /// Show a reply in OpenUI Lang. `complete` is for the finished reply:
-    /// partial anchors are errors then, instead of waiting for more text.
-    pub fn show_reply(&mut self, text: &str, complete: bool) -> Result<(), String> {
-        let lib = library();
-        let tree = openui_lang::runtime::Runtime::mount(parse(text, lib), lib, &[], &mut NoTools).tree();
-        let (anchors, panel) = match &tree {
-            Some(root) => anchors::split(root, complete)?,
-            None => (Vec::new(), false),
-        };
-        let card = if panel { Card::Reply(text.to_owned()) } else { Card::None };
-        self.set(card, anchors)
     }
 
     /// Fade everything out (Escape).
@@ -299,56 +313,66 @@ impl View {
         }
     }
 
-    /// Draw the frame: transparent except for what the overlay shows.
-    pub fn frame(&self) -> Result<Pixmap, String> {
-        let mut out = Pixmap::new(self.width, self.height).expect("screen size is non-zero");
-        self.draw(&mut out)?;
-        Ok(out)
+    /// The overlay's frame (transparent except for what it shows) and the
+    /// screen area that changed since the last call. Only that area is
+    /// cleared and drawn; the rest of the frame is kept.
+    pub fn frame(&mut self) -> Result<(&Pixmap, Option<Rect>), String> {
+        let now = self.bounds().filter(|_| self.opacity.value() > 0.0);
+        let damage = match (self.drawn, now) {
+            (Some(a), Some(b)) => Some(a.union(&b)),
+            (a, b) => a.or(b),
+        };
+        let mut frame = std::mem::replace(&mut self.frame, Pixmap::new(1, 1).expect("1x1"));
+        if let Some(old) = self.drawn.and_then(|r| skia_rect(r.inflate(1.0))) {
+            let clear = Paint { blend_mode: BlendMode::Clear, ..Paint::default() };
+            frame.fill_rect(old, &clear, Transform::identity(), None);
+        }
+        let drawn = self.draw(&mut frame.as_mut());
+        self.frame = frame;
+        drawn?;
+        self.drawn = now;
+        Ok((&self.frame, damage))
     }
 
-    /// Draw onto `target` (a transparent frame, or a screenshot when headless).
-    pub fn draw(&self, target: &mut Pixmap) -> Result<(), String> {
+    /// The frame no longer reaches the screen (the overlay was hidden): start
+    /// the next one from transparent.
+    pub fn forget_frame(&mut self) {
+        self.frame.fill(tiny_skia::Color::TRANSPARENT);
+        self.drawn = None;
+    }
+
+    /// Draw onto `target` (the frame, or a screenshot when headless). Every
+    /// element carries the overall opacity itself, so no screen-sized layer
+    /// is needed.
+    pub fn draw(&mut self, target: &mut PixmapMut<'_>) -> Result<(), String> {
         let opacity = self.opacity.value().clamp(0.0, 1.0) as f32;
         if opacity <= 0.0 {
             return Ok(());
         }
-        let mut layer = Pixmap::new(self.width, self.height).expect("screen size is non-zero");
-        let svg = self.anchor_svg()?;
+        let svg = self.anchor_svg(opacity)?;
         if !svg.is_empty() {
-            paint_svg(&svg, &mut layer, 0.0, 0.0)?;
+            paint_svg(&svg, target, Transform::identity())?;
         }
-        if let (Some(rect), Some(panel)) = (self.card_rect(), &self.panel) {
+        if let (Some(rect), Some(panel)) = (self.card_rect(), &mut self.panel) {
             let alpha = self.card_alpha.value().clamp(0.0, 1.0) as f32;
-            let full = panel.frame(None)?;
+            let full = panel.raster()?;
+            // Rises 8px into place as it fades in, on whole pixels so text stays sharp.
+            let (x, y) = (rect.x.trunc() as f32, (rect.y + f64::from((1.0 - alpha) * 8.0)).trunc() as f32);
             // The panel grows with a spring; show only what has opened so far.
-            let shown = IntRect::from_xywh(0, 0, full.width(), (rect.h.ceil() as u32).clamp(1, full.height()))
-                .and_then(|r| full.clone_rect(r))
-                .ok_or("the panel has no area")?;
-            // Rises 8px into place as it fades in.
-            let rise = f64::from((1.0 - alpha) * 8.0);
-            layer.draw_pixmap(
-                rect.x as i32,
-                (rect.y + rise) as i32,
-                shown.as_ref(),
-                &PixmapPaint { opacity: alpha, ..PixmapPaint::default() },
-                Transform::identity(),
-                None,
-            );
+            let shown = (rect.h.ceil() as f32).clamp(1.0, full.height() as f32);
+            let area = tiny_skia::Rect::from_xywh(x, y, full.width() as f32, shown).ok_or("the panel has no area")?;
+            let paint = Paint {
+                shader: Pattern::new(full.as_ref(), SpreadMode::Pad, FilterQuality::Nearest, alpha * opacity, Transform::from_translate(x, y)),
+                ..Paint::default()
+            };
+            target.fill_rect(area, &paint, Transform::identity(), None);
         }
-        target.draw_pixmap(
-            0,
-            0,
-            layer.as_ref(),
-            &PixmapPaint { opacity, quality: FilterQuality::Nearest, ..PixmapPaint::default() },
-            Transform::identity(),
-            None,
-        );
         Ok(())
     }
 
     /// The anchors as one SVG over the whole screen, in OpenUI's tokens: the
     /// accent for what is pointed at, the panel surface for captions.
-    fn anchor_svg(&self) -> Result<String, String> {
+    fn anchor_svg(&self, opacity: f32) -> Result<String, String> {
         let visible: Vec<_> = self
             .anchors
             .iter()
@@ -362,12 +386,12 @@ impl View {
         let on = tok::ON_ACCENT.0;
         let surface = tok::SURFACE.0;
         let mut s = String::new();
-        let _ = write!(
+        write!(
             s,
-            r#"<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}" font-family="{FAMILY}"><defs><marker id="tip" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="4" markerHeight="4" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="{accent}"/></marker></defs>"#,
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}" font-family="{FAMILY}"><defs><marker id="tip" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="4" markerHeight="4" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="{accent}"/></marker></defs><g opacity="{opacity:.3}">"#,
             w = self.width,
             h = self.height,
-        );
+        ).expect("writing to a String cannot fail");
         let label_w = |t: &str, px: f64| f.width(t, px, Weight::Medium);
         for d in visible {
             // Critically damped, so `p` only climbs to 1.
@@ -376,7 +400,7 @@ impl View {
                 AnchorShape::Highlight { rect, label } => {
                     // Closes in from 12px larger onto its box.
                     let r = rect.inflate(4.0 + (1.0 - p) * 12.0);
-                    let _ = write!(
+                    write!(
                         s,
                         r#"<rect x="{:.1}" y="{:.1}" width="{:.1}" height="{:.1}" rx="10" fill="{accent}" fill-opacity="{:.3}" stroke="{accent}" stroke-width="2" stroke-opacity="{p:.3}"/>"#,
                         r.x,
@@ -384,28 +408,28 @@ impl View {
                         r.w,
                         r.h,
                         0.08 * p,
-                    );
+                    ).expect("writing to a String cannot fail");
                     if let Some(label) = label {
                         let w = label_w(label, 14.0) + 20.0;
                         let (lx, ly) = (r.x, (r.y - 32.0).max(2.0));
-                        let _ = write!(
+                        write!(
                             s,
                             r#"<g opacity="{p:.3}"><rect x="{lx:.1}" y="{ly:.1}" width="{w:.1}" height="26" rx="8" fill="{accent}"/><text x="{:.1}" y="{:.1}" font-size="14" font-weight="500" letter-spacing="{:.2}" fill="{on}">{}</text></g>"#,
                             lx + 10.0,
                             ly + 17.5,
                             TRACKING_EM * 14.0,
                             esc(label),
-                        );
+                        ).expect("writing to a String cannot fail");
                     }
                 }
                 AnchorShape::Arrow { from, to } => {
                     // The shaft traces itself from the tail.
                     let (ex, ey) = (from.x + (to.x - from.x) * p, from.y + (to.y - from.y) * p);
-                    let _ = write!(
+                    write!(
                         s,
                         r#"<line x1="{:.1}" y1="{:.1}" x2="{ex:.1}" y2="{ey:.1}" stroke="{surface}" stroke-opacity="0.6" stroke-width="6" stroke-linecap="round"/><line x1="{:.1}" y1="{:.1}" x2="{ex:.1}" y2="{ey:.1}" stroke="{accent}" stroke-width="3" stroke-linecap="round" marker-end="url(#tip)"/>"#,
                         from.x, from.y, from.x, from.y,
-                    );
+                    ).expect("writing to a String cannot fail");
                 }
                 AnchorShape::Step { n, at, text } => {
                     let tw = label_w(text, 14.0) + 24.0;
@@ -413,7 +437,7 @@ impl View {
                     // they stay readable.
                     let left = at.x + 22.0 + tw > self.width as f64 - 8.0;
                     let bx = if left { at.x - 22.0 - tw } else { at.x + 22.0 };
-                    let _ = write!(
+                    write!(
                         s,
                         r#"<g opacity="{p:.3}"><rect x="{:.1}" y="{:.1}" width="{tw:.1}" height="30" rx="10" fill="{surface}" fill-opacity="0.96" {}/><text x="{:.1}" y="{:.1}" font-size="14" font-weight="500" letter-spacing="{:.2}" {}>{}</text></g><g transform="translate({:.1} {:.1}) scale({p:.3})"><circle r="14" fill="{accent}"/><text y="5" text-anchor="middle" font-size="14" font-weight="600" fill="{on}">{n}</text></g>"#,
                         bx,
@@ -426,13 +450,17 @@ impl View {
                         esc(text),
                         at.x,
                         at.y,
-                    );
+                    ).expect("writing to a String cannot fail");
                 }
             }
         }
-        s.push_str("</svg>");
+        s.push_str("</g></svg>");
         Ok(s)
     }
+}
+
+fn skia_rect(r: Rect) -> Option<tiny_skia::Rect> {
+    tiny_skia::Rect::from_xywh(r.x as f32, r.y as f32, r.w as f32, r.h as f32)
 }
 
 /// What a press on the overlay did.
@@ -457,9 +485,10 @@ mod tests {
 
     #[test]
     fn empty_view_is_fully_transparent_and_takes_no_input() {
-        let v = View::new(320, 200);
-        let f = v.frame().unwrap();
+        let mut v = View::new(320, 200);
+        let (f, damage) = v.frame().unwrap();
         assert!(f.pixels().iter().all(|p| p.alpha() == 0));
+        assert_eq!(damage, None);
         assert!(v.input_rects().is_empty());
     }
 
@@ -478,9 +507,9 @@ mod tests {
         let r = v.card_rect().unwrap();
         assert!((r.x + r.w / 2.0 - 640.0).abs() < 1.0, "{r:?}");
         assert_eq!(v.input_rects(), vec![r]);
-        let f = v.frame().unwrap();
-        assert_eq!(alpha_at(&f, (r.x + 40.0) as u32, (r.y + 40.0) as u32), 255);
-        assert_eq!(alpha_at(&f, 5, 5), 0);
+        let (f, _) = v.frame().unwrap();
+        assert_eq!(alpha_at(f, (r.x + 40.0) as u32, (r.y + 40.0) as u32), 255);
+        assert_eq!(alpha_at(f, 5, 5), 0);
     }
 
     #[test]
@@ -505,9 +534,9 @@ mod tests {
             card.x >= 300.0,
             "card should be right of the highlight: {card:?}"
         );
-        let f = v.frame().unwrap();
+        let (f, _) = v.frame().unwrap();
         // The highlight's stroke is drawn…
-        assert!(alpha_at(&f, 100 - 4, 325) > 0);
+        assert!(alpha_at(f, 100 - 4, 325) > 0);
         // …but only the card takes input.
         assert!(v.input_rects().iter().all(|r| !r.contains(150.0, 325.0)));
     }
@@ -554,6 +583,8 @@ mod tests {
         let mut v = View::new(640, 480);
         v.set(Card::Error("boom".into()), vec![]).unwrap();
         v.settle();
+        let (_, shown) = v.frame().unwrap();
+        let shown = shown.expect("the card is damage");
         v.fade_out();
         let mut frames = 0;
         while !v.faded_out() {
@@ -561,14 +592,17 @@ mod tests {
             frames += 1;
             assert!(frames < 600, "fade never finished");
         }
-        assert!(v.frame().unwrap().pixels().iter().all(|p| p.alpha() <= 3));
+        // The kept frame is cleared where the card was, and that is the damage.
+        let (f, damage) = v.frame().unwrap();
+        assert!(f.pixels().iter().all(|p| p.alpha() <= 3));
+        assert_eq!(damage, Some(shown));
     }
 
     #[test]
     fn to_assistant_button_returns_its_message() {
         let reply = "root = Card([TextContent(\"Wi-Fi is off.\"), Buttons([Button(\"Next step\", Action([@ToAssistant(\"show me the next step\")]))])])";
         let mut v = View::new(1280, 720);
-        v.show_reply(reply, true).unwrap();
+        v.show_reply(parse(reply, library()), true).unwrap();
         v.settle();
         let card = v.card_rect().unwrap();
         // The button row sits under the text, at the panel's left padding.

@@ -36,9 +36,10 @@ pub fn render(opts: &RenderOptions) -> Result<usize, String> {
     let mut view = View::new(shot.width(), shot.height());
     let dt = 1.0 / opts.fps as f64;
     let mut n = 0;
-    let mut write = |view: &View| -> Result<(), String> {
-        let mut frame = shot.clone();
-        view.draw(&mut frame)?;
+    let mut frame = shot.clone();
+    let mut write = |view: &mut View| -> Result<(), String> {
+        frame.data_mut().copy_from_slice(shot.data());
+        view.draw(&mut frame.as_mut())?;
         let path = opts.out.join(format!("frame-{n:04}.png"));
         frame
             .save_png(&path)
@@ -56,26 +57,26 @@ pub fn render(opts: &RenderOptions) -> Result<usize, String> {
     )?;
     for _ in 0..(opts.fps / 2) {
         view.advance(dt);
-        write(&view)?;
+        write(&mut view)?;
     }
     let chars: Vec<char> = reply.chars().collect();
     for chunk in chars.chunks(opts.chars_per_frame.max(1)) {
-        if let Some(reply) = source.push(&chunk.iter().collect::<String>()) {
-            view.show_reply(&reply, false)?;
+        source.push(&chunk.iter().collect::<String>());
+        if let Some(reply) = source.take() {
+            view.show_reply(reply, false)?;
         }
         view.advance(dt);
-        write(&view)?;
+        write(&mut view)?;
     }
-    let reply = source.finish()?;
-    view.show_reply(&reply, true)?;
+    view.show_reply(source.finish()?, true)?;
     let mut settle = 0;
     while view.advance(dt) && settle < opts.fps * 5 {
-        write(&view)?;
+        write(&mut view)?;
         settle += 1;
     }
     for _ in 0..(opts.hold * opts.fps as f64) as u32 {
         view.advance(dt);
-        write(&view)?;
+        write(&mut view)?;
     }
     Ok(n)
 }

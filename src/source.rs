@@ -1,26 +1,43 @@
-//! The model's reply as it streams in: the OpenUI Lang text so far, with the
-//! Markdown code fence models like to wrap it in taken off.
+//! The model's reply as it streams in, parsed incrementally. Tokens are only
+//! collected on arrival; the parser runs once per frame over what arrived
+//! since the last one. The parser also takes off the Markdown code fence
+//! models like to wrap the reply in.
 
-use openui_lang::parser::{parse, IssueCode};
+use openui_lang::parser::{IssueCode, ParseResult, StreamParser};
 
-/// Reply text in, OpenUI Lang out.
-#[derive(Default)]
+/// Reply text in, parse results out.
 pub struct UiSource {
-    text: String,
+    parser: StreamParser<'static>,
+    /// Tokens since the last parse.
+    pending: String,
+}
+
+impl Default for UiSource {
+    fn default() -> Self {
+        UiSource { parser: StreamParser::new(crate::library::library()), pending: String::new() }
+    }
 }
 
 impl UiSource {
-    /// Feed the next chunk; returns the reply so far.
-    pub fn push(&mut self, chunk: &str) -> Option<String> {
-        self.text.push_str(chunk);
-        let body = self.body();
-        (!body.trim().is_empty()).then(|| body.to_owned())
+    /// Queue the next chunk; nothing is parsed yet.
+    pub fn push(&mut self, chunk: &str) {
+        self.pending.push_str(chunk);
     }
 
-    /// The reply is complete: the final text, strictly checked.
-    pub fn finish(self) -> Result<String, String> {
-        let body = self.body().to_owned();
-        let result = parse(&body, crate::library::library());
+    /// The reply so far, when chunks arrived since the last call and it holds
+    /// a statement.
+    pub fn take(&mut self) -> Option<ParseResult> {
+        if self.pending.is_empty() {
+            return None;
+        }
+        let result = self.parser.push(&self.pending, false);
+        self.pending.clear();
+        (result.statement_count > 0).then_some(result)
+    }
+
+    /// The reply is complete: the final parse, strictly checked.
+    pub fn finish(mut self) -> Result<ParseResult, String> {
+        let result = self.parser.push(&self.pending, true);
         // Unknown components still draw, as a visible `unsupported:` note.
         let issues: Vec<String> = result
             .errors
@@ -32,16 +49,17 @@ impl UiSource {
             _ if result.incomplete => Err("the reply stops mid-statement".into()),
             (_, false) => Err(issues.join("; ")),
             (None, true) => Err("the reply holds no UI".into()),
-            (Some(_), true) => Ok(body),
+            (Some(_), true) => Ok(result),
         }
     }
+}
 
-    fn body(&self) -> &str {
-        let t = self.text.trim_start();
-        let Some(fenced) = t.strip_prefix("```") else { return t };
-        let after = fenced.split_once('\n').map_or("", |(_, rest)| rest);
-        after.split("```").next().unwrap_or_default()
-    }
+/// Parse a whole reply at once, as streaming it would.
+#[cfg(test)]
+pub fn whole(text: &str) -> Result<ParseResult, String> {
+    let mut src = UiSource::default();
+    src.push(text);
+    src.finish()
 }
 
 #[cfg(test)]
@@ -52,12 +70,14 @@ mod tests {
     fn strips_the_fence_and_finishes() {
         let reply = "```openui\nroot = Card([CardHeader(\"Hi\"), Highlight(1, 2, 3, 4), TextContent(\"Done\")])\n```";
         let mut src = UiSource::default();
-        let mut last = None;
+        let mut parsed = 0;
         for chunk in reply.as_bytes().chunks(9) {
-            last = src.push(std::str::from_utf8(chunk).unwrap()).or(last);
+            src.push(std::str::from_utf8(chunk).unwrap());
+            parsed += usize::from(src.take().is_some());
         }
-        assert!(!last.unwrap().contains("```"));
-        assert!(src.finish().unwrap().starts_with("root = Card("));
+        assert!(parsed > 0);
+        assert!(src.take().is_none(), "nothing new, nothing parsed");
+        assert!(src.finish().unwrap().root.is_some());
     }
 
     #[test]
@@ -69,9 +89,7 @@ mod tests {
 
     #[test]
     fn non_numeric_anchor_coordinates_fail_loudly() {
-        let mut src = UiSource::default();
-        src.push("root = Card([Highlight(\"left\", 2, 3, 4)])");
-        let err = src.finish().unwrap_err();
+        let err = whole("root = Card([Highlight(\"left\", 2, 3, 4)])").unwrap_err();
         assert!(err.contains("Highlight"), "{err}");
     }
 
@@ -83,12 +101,12 @@ mod tests {
             let mut view = crate::view::View::new(1280, 800);
             // Every prefix the view would see has to draw, not just the end.
             for chunk in text.as_bytes().chunks(24) {
-                if let Some(reply) = src.push(std::str::from_utf8(chunk).unwrap()) {
-                    view.show_reply(&reply, false).unwrap();
+                src.push(std::str::from_utf8(chunk).unwrap());
+                if let Some(reply) = src.take() {
+                    view.show_reply(reply, false).unwrap();
                 }
             }
-            let reply = src.finish().unwrap();
-            view.show_reply(&reply, true).unwrap();
+            view.show_reply(src.finish().unwrap(), true).unwrap();
             assert!(view.anchor_count() >= 3, "{path}");
             assert!(!view.panel_issues(), "{path} draws without unsupported notes");
         }
