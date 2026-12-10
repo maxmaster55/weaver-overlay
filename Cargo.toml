@@ -7,6 +7,7 @@ description = "A screen-anchored OpenUI assistant overlay for Linux (X11 and lay
 
 [dependencies]
 openui-lang = { path = "../openui-lang" }
+openui-native = { path = "../openui-native" }
 weaver-motion = { git = "https://github.com/maxmaster55/weave-motion" }
 resvg = "0.51"
 tiny-skia = "0.12"

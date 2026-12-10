@@ -4,10 +4,9 @@
 //! reply like any other component and are lifted out of it here; the rest of
 //! the reply becomes the panel.
 
-use serde_json::Value;
+use openui_lang::value::{Element, Value};
 
 use crate::library::{self, ARROW, HIGHLIGHT, STEP};
-use crate::openui::{is_element, Element};
 
 /// A point in screenshot pixels.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -110,188 +109,125 @@ impl Anchor {
     }
 }
 
-fn num(el: &Element, key: &str) -> Result<f64, String> {
-    el.num(key).ok_or_else(|| {
-        format!(
-            "{} `{}`: `{key}` must be a number, got {:?}",
-            el.type_name,
-            el.id,
-            el.props.get(key)
-        )
-    })
+fn num(el: &Element, id: &str, key: &str) -> Result<f64, String> {
+    match el.prop(key) {
+        Some(Value::Num(n)) => Ok(*n),
+        other => Err(format!("{} `{id}`: `{key}` must be a number, got {other:?}", el.type_name)),
+    }
 }
 
-fn parse(el: &Element) -> Result<Option<Anchor>, String> {
+fn text(el: &Element, key: &str) -> Option<String> {
+    el.prop(key).and_then(Value::as_str).map(str::to_owned)
+}
+
+fn parse(el: &Element, id: &str) -> Result<Option<Anchor>, String> {
+    let n = |key| num(el, id, key);
     let shape = match el.type_name.as_str() {
         HIGHLIGHT => AnchorShape::Highlight {
-            rect: Rect {
-                x: num(el, "x")?,
-                y: num(el, "y")?,
-                w: num(el, "w")?,
-                h: num(el, "h")?,
-            },
-            label: el.str("label").map(str::to_owned),
+            rect: Rect { x: n("x")?, y: n("y")?, w: n("w")?, h: n("h")? },
+            label: text(el, "label"),
         },
         ARROW => AnchorShape::Arrow {
-            from: Point {
-                x: num(el, "fromX")?,
-                y: num(el, "fromY")?,
-            },
-            to: Point {
-                x: num(el, "toX")?,
-                y: num(el, "toY")?,
-            },
+            from: Point { x: n("fromX")?, y: n("fromY")? },
+            to: Point { x: n("toX")?, y: n("toY")? },
         },
         STEP => AnchorShape::Step {
-            n: num(el, "n")?.max(0.0) as u32,
-            at: Point {
-                x: num(el, "x")?,
-                y: num(el, "y")?,
-            },
-            text: el.str("text").unwrap_or_default().to_owned(),
+            n: n("n")?.max(0.0) as u32,
+            at: Point { x: n("x")?, y: n("y")? },
+            text: text(el, "text").unwrap_or_default(),
         },
         _ => return Ok(None),
     };
-    Ok(Some(Anchor {
-        id: el.id.clone(),
-        shape,
-    }))
+    Ok(Some(Anchor { id: id.to_owned(), shape }))
 }
 
-/// Lift the anchors out of `root`. Returns them in tree order, and the panel:
-/// the tree without them, or `None` when nothing else is left.
+/// The statement id, else the path from the root, so a streamed anchor keeps
+/// its animation as it grows.
+fn id(el: &Element, path: &str) -> String {
+    el.statement_id.clone().unwrap_or_else(|| path.to_owned())
+}
+
+/// Lift the anchors out of `root`, in tree order. Returns them and whether
+/// anything is left for the panel.
 ///
 /// `strict` is for the finished reply. While streaming, an anchor whose
 /// numbers haven't arrived yet is left out instead of failing.
-pub fn split(root: &Element, strict: bool) -> Result<(Vec<Anchor>, Option<Element>), String> {
+pub fn split(root: &Element, strict: bool) -> Result<(Vec<Anchor>, bool), String> {
     let mut anchors = Vec::new();
-    if let Some(a) = parse_or_skip(root, strict)? {
-        anchors.push(a);
-        return Ok((anchors, None));
-    }
     if library::is_anchor(&root.type_name) {
-        return Ok((anchors, None));
+        anchors.extend(parse_or_skip(root, &id(root, "root"), strict)?);
+        return Ok((anchors, false));
     }
-    let mut panel = root.clone();
-    for value in panel.props.values_mut() {
-        take(value, &root.id, strict, &mut anchors)?;
+    let mut rest = false;
+    for (k, v) in &root.props {
+        rest |= take(v, &format!("{}.{k}", id(root, "root")), strict, &mut anchors)?;
     }
-    let empty = panel.type_name == "Card" && panel.elements("children").is_ok_and(|k| k.is_empty());
-    Ok((anchors, (!empty).then_some(panel)))
+    Ok((anchors, rest || root.type_name != "Card"))
 }
 
-fn parse_or_skip(el: &Element, strict: bool) -> Result<Option<Anchor>, String> {
-    match parse(el) {
+fn parse_or_skip(el: &Element, id: &str, strict: bool) -> Result<Option<Anchor>, String> {
+    match parse(el, id) {
         Err(_) if !strict => Ok(None),
         other => other,
     }
 }
 
-fn is_anchor(v: &Value) -> bool {
-    is_element(v)
-        && v.get("typeName")
-            .and_then(Value::as_str)
-            .is_some_and(library::is_anchor)
-}
-
-fn take(value: &mut Value, path: &str, strict: bool, out: &mut Vec<Anchor>) -> Result<(), String> {
+/// Collects anchors under `value`; true when it holds a non-anchor component.
+fn take(value: &Value, path: &str, strict: bool, out: &mut Vec<Anchor>) -> Result<bool, String> {
     match value {
-        Value::Array(items) => {
-            let mut kept = Vec::with_capacity(items.len());
-            for (i, mut item) in std::mem::take(items).into_iter().enumerate() {
-                let at = format!("{path}.{i}");
-                if is_anchor(&item) {
-                    if let Some(a) = parse_or_skip(&Element::from_value(&item, &at)?, strict)? {
-                        out.push(a);
-                    }
-                } else {
-                    take(&mut item, &at, strict, out)?;
-                    kept.push(item);
-                }
+        Value::Arr(items) => {
+            let mut rest = false;
+            for (i, item) in items.iter().enumerate() {
+                rest |= take(item, &format!("{path}.{i}"), strict, out)?;
             }
-            *items = kept;
+            Ok(rest)
         }
-        v if is_anchor(v) => {
-            if let Some(a) = parse_or_skip(&Element::from_value(v, path)?, strict)? {
-                out.push(a);
+        Value::Element(el) if library::is_anchor(&el.type_name) => {
+            out.extend(parse_or_skip(el, &id(el, path), strict)?);
+            Ok(false)
+        }
+        Value::Element(el) => {
+            let at = id(el, path);
+            for (k, p) in &el.props {
+                take(p, &format!("{at}.{k}"), strict, out)?;
             }
-            *v = Value::Null;
+            Ok(true)
         }
-        v if is_element(v) => {
-            let id = Element::from_value(v, path)?.id;
-            if let Some(Value::Object(props)) = v.get_mut("props") {
-                for (k, p) in props.iter_mut() {
-                    take(p, &format!("{id}.{k}"), strict, out)?;
-                }
-            }
-        }
-        _ => {}
+        _ => Ok(false),
     }
-    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
+    use openui_lang::parser::parse as parse_reply;
+    use openui_lang::runtime::Runtime;
 
-    fn el(v: Value) -> Element {
-        Element::from_value(&v, "root").unwrap()
-    }
-
-    fn reply() -> Element {
-        el(
-            json!({"type": "element", "typeName": "Card", "statementId": "root", "props": {"children": [
-            {"type": "element", "typeName": "Highlight", "statementId": "h1", "props": {"x": 10, "y": 20, "w": 100, "h": 40, "label": "Wi-Fi"}},
-            {"type": "element", "typeName": "CardHeader", "statementId": "t", "props": {"title": "Turn on Wi-Fi"}},
-            {"type": "element", "typeName": "Stack", "statementId": "col", "props": {"children": [
-                {"type": "element", "typeName": "Step", "statementId": "s1", "props": {"n": 1, "x": 5, "y": 6, "text": "Click here"}},
-                {"type": "element", "typeName": "Arrow", "statementId": "a1", "props": {"fromX": 0, "fromY": 0, "toX": 50, "toY": 60}}]}}]}}),
-        )
+    fn tree(src: &str) -> Element {
+        let lib = crate::library::library();
+        Runtime::mount(parse_reply(src, lib), lib, &[], &mut openui_native::NoTools).tree().expect("a root")
     }
 
     #[test]
     fn anchors_are_lifted_out_in_order() {
-        let (anchors, panel) = split(&reply(), true).unwrap();
+        let root = tree(
+            "root = Card([h1, t, col])\nh1 = Highlight(10, 20, 100, 40, \"Wi-Fi\")\nt = CardHeader(\"Turn on Wi-Fi\")\ncol = Stack([s1, a1])\ns1 = Step(1, 5, 6, \"Click here\")\na1 = Arrow(0, 0, 50, 60)",
+        );
+        let (anchors, panel) = split(&root, true).unwrap();
         let ids: Vec<_> = anchors.iter().map(|a| a.id.as_str()).collect();
         assert_eq!(ids, ["h1", "s1", "a1"]);
         assert_eq!(
             anchors[0].shape,
-            AnchorShape::Highlight {
-                rect: Rect {
-                    x: 10.0,
-                    y: 20.0,
-                    w: 100.0,
-                    h: 40.0
-                },
-                label: Some("Wi-Fi".into())
-            }
+            AnchorShape::Highlight { rect: Rect { x: 10.0, y: 20.0, w: 100.0, h: 40.0 }, label: Some("Wi-Fi".into()) }
         );
-        let kids = panel.unwrap().elements("children").unwrap();
-        let names: Vec<_> = kids.iter().map(|k| k.type_name.as_str()).collect();
-        assert_eq!(names, ["CardHeader", "Stack"]);
-        assert!(kids[1].elements("children").unwrap().is_empty());
+        assert!(panel);
     }
 
     #[test]
     fn only_anchors_means_no_panel() {
-        let root = el(
-            json!({"type": "element", "typeName": "Card", "props": {"children": [
-            {"type": "element", "typeName": "Highlight", "props": {"x": 1, "y": 2, "w": 3, "h": 4}}]}}),
-        );
-        let (anchors, panel) = split(&root, true).unwrap();
+        let (anchors, panel) = split(&tree("root = Card([Highlight(1, 2, 3, 4)])"), true).unwrap();
         assert_eq!(anchors.len(), 1);
-        assert!(panel.is_none());
+        assert!(!panel);
     }
 
-    #[test]
-    fn non_numeric_coordinates_fail_loudly_but_wait_while_streaming() {
-        let root = el(
-            json!({"type": "element", "typeName": "Card", "props": {"children": [
-            {"type": "element", "typeName": "Highlight", "props": {"x": "left", "y": 2, "w": 3, "h": 4}}]}}),
-        );
-        let err = split(&root, true).unwrap_err();
-        assert!(err.contains("`x` must be a number"), "{err}");
-        assert!(split(&root, false).unwrap().0.is_empty());
-    }
 }

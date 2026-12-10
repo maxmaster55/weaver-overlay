@@ -342,8 +342,8 @@ impl Daemon {
             return;
         }
         if let Some(source) = self.source.as_mut() {
-            if let Some(tree) = source.push(t) {
-                if let Err(e) = self.view.show_reply(&tree, false) {
+            if let Some(reply) = source.push(t) {
+                if let Err(e) = self.view.show_reply(&reply, false) {
                     eprintln!("weaver-overlay: partial reply not drawable yet: {e}");
                 }
             }
@@ -491,7 +491,7 @@ impl Daemon {
                 Some(source) => source
                     .finish()
                     .map_err(|e| format!("the model's reply is not valid OpenUI Lang: {e}"))
-                    .and_then(|tree| self.view.show_reply(&tree, true)),
+                    .and_then(|reply| self.view.show_reply(&reply, true)),
                 None => Ok(()),
             },
             State::Error { message } => {

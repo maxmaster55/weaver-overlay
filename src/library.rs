@@ -1,123 +1,64 @@
-//! The component library the overlay understands: OpenUI's own components
-//! that the panel draws, plus the screen anchors. One table feeds the parser
-//! (positional arguments → props), the panel (what it can draw) and the
-//! model prompt (the signatures), so they cannot drift apart.
+//! The component library the overlay understands: openui-native's OpenUI
+//! components plus the screen anchors. One table feeds the parser, the
+//! renderer and the model prompt (the signatures), so they cannot drift apart.
 
-pub struct Component {
-    pub name: &'static str,
-    /// Prop names in argument order.
-    pub params: &'static [&'static str],
-    /// The signature in OpenUI Lang prompt notation, with a short purpose.
-    pub signature: &'static str,
-    pub kind: Kind,
-}
+use std::sync::OnceLock;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Kind {
-    /// Drawn in the floating panel.
-    Panel,
-    /// Lifted out of the panel and drawn on the screen itself.
-    Anchor,
-}
+use openui_lang::library::Library;
+use openui_native::library::{library_json, Component, Param, Ty, COMPONENTS};
 
 pub const HIGHLIGHT: &str = "Highlight";
 pub const ARROW: &str = "Arrow";
 pub const STEP: &str = "Step";
+/// Lifted out of the reply and drawn on the screen itself, not in the panel.
+pub const ANCHORS: &[&str] = &[HIGHLIGHT, ARROW, STEP];
 
-pub const COMPONENTS: &[Component] = &[
-    Component {
-        name: "Card",
-        params: &["children", "variant"],
-        signature: "Card(children: (CardHeader | TextContent | Callout | Steps | Buttons | Input | Stack | Highlight | Arrow | Step)[], variant?: \"card\" | \"sunk\" | \"clear\") — the root; one per reply",
-        kind: Kind::Panel,
-    },
-    Component {
-        name: "CardHeader",
-        params: &["title", "subtitle"],
-        signature: "CardHeader(title?: string, subtitle?: string)",
-        kind: Kind::Panel,
-    },
-    Component {
-        name: "TextContent",
-        params: &["text", "size"],
-        signature: "TextContent(text: string, size?: \"small\" | \"default\" | \"large\" | \"small-heavy\" | \"large-heavy\")",
-        kind: Kind::Panel,
-    },
-    Component {
-        name: "Callout",
-        params: &["variant", "title", "description"],
-        signature: "Callout(variant: \"info\" | \"warning\" | \"error\" | \"success\" | \"neutral\", title: string, description: string)",
-        kind: Kind::Panel,
-    },
-    Component {
-        name: "Steps",
-        params: &["items"],
-        signature: "Steps(items: StepsItem[]) — a step-by-step guide",
-        kind: Kind::Panel,
-    },
-    Component {
-        name: "StepsItem",
-        params: &["title", "details"],
-        signature: "StepsItem(title: string, details: string)",
-        kind: Kind::Panel,
-    },
-    Component {
-        name: "Buttons",
-        params: &["buttons", "direction"],
-        signature: "Buttons(buttons: Button[], direction?: \"row\" | \"column\")",
-        kind: Kind::Panel,
-    },
-    Component {
-        name: "Button",
-        params: &["label", "action", "variant", "type", "size"],
-        signature: "Button(label: string, action?: ActionExpression, variant?: \"primary\" | \"secondary\" | \"tertiary\", type?: \"normal\" | \"destructive\")",
-        kind: Kind::Panel,
-    },
-    Component {
-        name: "Input",
-        params: &["name", "placeholder", "type", "rules", "value"],
-        signature: "Input(name: string, placeholder?: string, type?: \"text\" | \"email\" | \"password\" | \"number\" | \"url\")",
-        kind: Kind::Panel,
-    },
-    Component {
-        name: "Stack",
-        params: &["children", "direction", "gap", "align", "justify", "wrap"],
-        signature: "Stack(children: any[], direction?: \"row\" | \"column\", gap?: \"none\" | \"xs\" | \"s\" | \"m\" | \"l\" | \"xl\" | \"2xl\")",
-        kind: Kind::Panel,
-    },
+const fn num(name: &'static str) -> Param {
+    Param { name, ty: Ty::Num, required: true }
+}
+
+const ANCHOR_COMPONENTS: &[Component] = &[
     Component {
         name: HIGHLIGHT,
-        params: &["x", "y", "w", "h", "label"],
-        signature: "Highlight(x: number, y: number, w: number, h: number, label?: string) — a box around something on screen",
-        kind: Kind::Anchor,
+        params: &[num("x"), num("y"), num("w"), num("h"), Param { name: "label", ty: Ty::Str, required: false }],
+        description: "a box around something on screen",
     },
     Component {
         name: ARROW,
-        params: &["fromX", "fromY", "toX", "toY"],
-        signature: "Arrow(fromX: number, fromY: number, toX: number, toY: number) — an arrow pointing at something",
-        kind: Kind::Anchor,
+        params: &[num("fromX"), num("fromY"), num("toX"), num("toY")],
+        description: "an arrow pointing at something",
     },
     Component {
         name: STEP,
-        params: &["n", "x", "y", "text"],
-        signature: "Step(n: number, x: number, y: number, text: string) — a numbered marker at (x, y) with a one-line instruction",
-        kind: Kind::Anchor,
+        params: &[num("n"), num("x"), num("y"), Param { name: "text", ty: Ty::Str, required: true }],
+        description: "a numbered marker at (x, y) with a one-line instruction",
     },
 ];
 
-pub fn component(name: &str) -> Option<&'static Component> {
-    COMPONENTS.iter().find(|c| c.name == name)
+fn all() -> impl Iterator<Item = &'static Component> {
+    COMPONENTS.iter().chain(ANCHOR_COMPONENTS)
+}
+
+/// Replies are rooted at a `Card`: the panel.
+pub fn library() -> &'static Library {
+    static LIB: OnceLock<Library> = OnceLock::new();
+    LIB.get_or_init(|| {
+        let components: Vec<Component> = all().copied().collect();
+        Library::from_json(&library_json("Card", &components)).expect("the component tables form a valid library")
+    })
 }
 
 pub fn is_anchor(name: &str) -> bool {
-    component(name).is_some_and(|c| c.kind == Kind::Anchor)
+    ANCHORS.contains(&name)
 }
 
 /// Every signature, one per line, for the system prompt.
 pub fn signatures() -> String {
-    COMPONENTS
-        .iter()
-        .map(|c| c.signature)
+    all()
+        .map(|c| match c.description {
+            "" => c.signature(),
+            d => format!("{} — {d}", c.signature()),
+        })
         .collect::<Vec<_>>()
         .join("\n")
 }
@@ -128,11 +69,13 @@ mod tests {
 
     #[test]
     fn names_are_unique_and_anchors_are_marked() {
-        let mut names: Vec<_> = COMPONENTS.iter().map(|c| c.name).collect();
+        let mut names: Vec<_> = all().map(|c| c.name).collect();
+        let n = names.len();
         names.sort_unstable();
         names.dedup();
-        assert_eq!(names.len(), COMPONENTS.len());
+        assert_eq!(names.len(), n);
         assert!(is_anchor(STEP) && !is_anchor("Card") && !is_anchor("Nope"));
         assert!(signatures().contains("Highlight(x: number"));
+        assert!(library().components.iter().any(|c| c.name == "Table"));
     }
 }

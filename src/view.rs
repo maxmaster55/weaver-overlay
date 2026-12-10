@@ -1,18 +1,21 @@
 //! What the overlay draws: anchors on top of the screen, the reply panel next
 //! to them (or the prompt), all faded together. One [`View`] per overlay; it
 //! owns every animation and produces a premultiplied RGBA frame plus the
-//! rectangles that should take the pointer.
+//! rectangles that should take the pointer. The panel is an openui-native
+//! [`Surface`], so the prompt, errors and replies all look like OpenUI.
 
 use std::fmt::Write as _;
 
-use resvg::tiny_skia::{FilterQuality, Pixmap, PixmapPaint, Transform};
-use resvg::usvg;
+use openui_lang::parser::parse;
+use openui_native::node::esc;
+use openui_native::text::{fonts, Weight, FAMILY, TRACKING_EM};
+use openui_native::theme as tok;
+use openui_native::{paint_svg, NoTools, Surface};
+use resvg::tiny_skia::{FilterQuality, IntRect, Pixmap, PixmapPaint, Transform};
 use weaver_motion::{Animated, SpringConfig};
 
 use crate::anchors::{self, Anchor, AnchorShape, Rect};
-use crate::openui::Element;
-use crate::panel::{esc, tok, Action, Panel, MARGIN};
-use crate::text::{fonts, Weight, FAMILY, TRACKING_EM};
+use crate::library::{library, ANCHORS};
 
 /// Width of the reply panel, in screen pixels.
 pub const CARD_W: f64 = 440.0;
@@ -34,88 +37,48 @@ fn progress_spring() -> SpringConfig {
     SpringConfig::from_duration_bounce(0.75, 0.0).expect("constant spring is valid")
 }
 
-/// Rasterise `svg` into `target` at `(x, y)`.
-pub fn paint_svg(svg: &str, target: &mut Pixmap, x: f32, y: f32) -> Result<(), String> {
-    let resolvers = usvg::Resolvers {
-        font: fonts()?.resolver(),
-        ..usvg::Resolvers::default()
-    };
-    let tree = usvg::Tree::from_str(svg, &usvg::Options::default(), &resolvers)
-        .map_err(|e| format!("the overlay produced invalid SVG: {e}"))?;
-    resvg::render(&tree, Transform::from_translate(x, y), &mut target.as_mut());
-    Ok(())
-}
-
 /// What the panel shows.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Card {
     None,
     /// The question box.
-    Prompt {
-        input: String,
-        question: Option<String>,
-    },
+    Prompt { input: String, question: Option<String> },
     /// Waiting for the first token.
-    Thinking {
-        question: String,
-    },
-    /// A reply (streaming or complete), as an OpenUI tree.
-    Reply(Box<Element>),
+    Thinking { question: String },
+    /// A reply (streaming or complete), as OpenUI Lang.
+    Reply(String),
     Error(String),
 }
 
+/// A string literal in OpenUI Lang (JSON's string syntax).
+fn lit(s: &str) -> String {
+    serde_json::Value::from(s).to_string()
+}
+
 impl Card {
-    /// Every card is an OpenUI tree, so all of them look like OpenUI.
-    fn tree(&self) -> Option<Element> {
-        let card = |kids: Vec<Element>| Element::new("Card", "overlay").children("children", kids);
-        let header = |title: &str, sub: Option<&str>| {
-            let h = Element::new("CardHeader", "title").prop("title", title);
-            match sub {
-                Some(s) => h.prop("subtitle", s),
-                None => h,
-            }
-        };
-        let hint = |t: &str| {
-            Element::new("TextContent", "hint")
-                .prop("text", t)
-                .prop("size", "small")
-        };
+    /// Every card is OpenUI Lang, so all of them look like OpenUI.
+    fn source(&self) -> Option<String> {
+        let hint = |t: &str| format!("TextContent({}, \"small\")", lit(t));
         match self {
             Card::None => None,
-            Card::Reply(root) => Some((**root).clone()),
-            Card::Prompt { input, question } => Some(card(vec![
-                header(
-                    "Ask about your screen",
-                    question
-                        .as_deref()
-                        .map(|q| format!("Follow-up to: {q}"))
-                        .as_deref(),
-                ),
-                Element::new("Input", "prompt")
-                    .prop("name", "question")
-                    .prop("placeholder", "Where do I change the display scale?")
-                    .prop(
-                        "value",
-                        if input.is_empty() {
-                            String::new()
-                        } else {
-                            format!("{input}▏")
-                        },
-                    ),
-                hint("Enter to ask · Esc to close"),
-            ])),
-            Card::Thinking { question } => Some(card(vec![
-                header(question, None),
-                hint("Looking at your screen…"),
-            ])),
-            Card::Error(message) => Some(card(vec![
-                header("weaver-overlay", None),
-                Element::new("Callout", "err")
-                    .prop("variant", "error")
-                    .prop("title", "Something went wrong")
-                    .prop("description", message.as_str()),
-                hint("Esc to close"),
-            ])),
+            Card::Reply(text) => Some(text.clone()),
+            Card::Prompt { input, question } => {
+                let sub = question.as_deref().map_or("null".into(), |q| lit(&format!("Follow-up to: {q}")));
+                let value = if input.is_empty() { String::new() } else { format!("{input}▏") };
+                Some(format!(
+                    "root = Card([CardHeader(\"Ask about your screen\", {sub}), Input(\"question\", \"Where do I change the display scale?\", \"text\", null, {}), {}])",
+                    lit(&value),
+                    hint("Enter to ask · Esc to close")
+                ))
+            }
+            Card::Thinking { question } => {
+                Some(format!("root = Card([CardHeader({}), {}])", lit(question), hint("Looking at your screen…")))
+            }
+            Card::Error(message) => Some(format!(
+                "root = Card([CardHeader(\"weaver-overlay\"), Callout(\"error\", \"Something went wrong\", {}), {}])",
+                lit(message),
+                hint("Esc to close")
+            )),
         }
     }
 }
@@ -133,7 +96,7 @@ pub struct View {
     width: u32,
     height: u32,
     card: Card,
-    panel: Option<Panel>,
+    panel: Option<Surface>,
     card_h: Animated<f64>,
     card_at: (f64, f64),
     card_alpha: Animated<f64>,
@@ -176,11 +139,7 @@ impl View {
                     next.push(d);
                 }
                 None => {
-                    next.push(Drawn {
-                        anchor,
-                        progress: Animated::new(0.0, 1.0, progress_spring()),
-                        delay: self.clock + fresh,
-                    });
+                    next.push(Drawn { anchor, progress: Animated::new(0.0, 1.0, progress_spring()), delay: self.clock + fresh });
                     fresh += ANCHOR_STAGGER;
                 }
             }
@@ -188,29 +147,55 @@ impl View {
         self.anchors = next;
 
         if card != self.card {
-            self.panel = card.tree().map(|t| Panel::layout(&t, CARD_W)).transpose()?;
+            self.load(&card)?;
             self.card = card;
-            match &self.panel {
-                Some(panel) => {
-                    let h = panel.height().min(self.height as f64 - 2.0 * GAP);
-                    if self.card_alpha.target() == 0.0 {
-                        self.card_h = Animated::resting(h, ui_spring());
-                    }
-                    self.card_h.set_target(h);
-                    self.card_alpha.set_target(1.0);
-                }
-                None => self.card_alpha.set_target(0.0),
-            }
         }
         self.card_at = self.place_card();
         Ok(())
     }
 
-    /// Show a reply tree. `complete` is for the finished reply: partial
-    /// anchors are errors then, instead of waiting for more text.
-    pub fn show_reply(&mut self, root: &Element, complete: bool) -> Result<(), String> {
-        let (anchors, panel) = anchors::split(root, complete)?;
-        let card = panel.map_or(Card::None, |p| Card::Reply(Box::new(p)));
+    /// Point the panel at `card`'s source. A reply that grows keeps its
+    /// surface, so what is already shown keeps its springs and user input.
+    fn load(&mut self, card: &Card) -> Result<(), String> {
+        let Some(text) = card.source() else {
+            self.card_alpha.set_target(0.0);
+            return Ok(());
+        };
+        let result = parse(&text, library());
+        match (&mut self.panel, matches!((&self.card, card), (Card::Reply(_), Card::Reply(_)))) {
+            (Some(panel), true) => panel.update(result),
+            _ => {
+                // Only replies stream in; the overlay's own cards appear whole.
+                let animate = matches!(card, Card::Reply(_));
+                let mut panel = Surface::new(library(), result, CARD_W, Box::new(NoTools), animate)?;
+                panel.hosting(ANCHORS);
+                self.panel = Some(panel);
+            }
+        }
+        self.retarget_height();
+        Ok(())
+    }
+
+    fn retarget_height(&mut self) {
+        let Some(panel) = &self.panel else { return };
+        let h = panel.height().min(f64::from(self.height) - 2.0 * GAP);
+        if self.card_alpha.target() == 0.0 {
+            self.card_h = Animated::resting(h, ui_spring());
+        }
+        self.card_h.set_target(h);
+        self.card_alpha.set_target(1.0);
+    }
+
+    /// Show a reply in OpenUI Lang. `complete` is for the finished reply:
+    /// partial anchors are errors then, instead of waiting for more text.
+    pub fn show_reply(&mut self, text: &str, complete: bool) -> Result<(), String> {
+        let lib = library();
+        let tree = openui_lang::runtime::Runtime::mount(parse(text, lib), lib, &[], &mut NoTools).tree();
+        let (anchors, panel) = match &tree {
+            Some(root) => anchors::split(root, complete)?,
+            None => (Vec::new(), false),
+        };
+        let card = if panel { Card::Reply(text.to_owned()) } else { Card::None };
         self.set(card, anchors)
     }
 
@@ -233,12 +218,19 @@ impl View {
             d.progress = Animated::resting(1.0, progress_spring());
             d.delay = 0.0;
         }
+        if let Some(p) = &mut self.panel {
+            p.settle();
+        }
     }
 
     /// Step all animations by `dt` seconds. True while anything moves.
     pub fn advance(&mut self, dt: f64) -> bool {
         self.clock += dt;
-        let mut moving = self.card_h.advance(dt);
+        let mut moving = self.panel.as_mut().is_some_and(|p| p.advance(dt));
+        if moving {
+            self.retarget_height();
+        }
+        moving |= self.card_h.advance(dt);
         moving |= self.card_alpha.advance(dt);
         moving |= self.opacity.advance(dt);
         for d in &mut self.anchors {
@@ -254,13 +246,9 @@ impl View {
     /// Where the panel goes: beside the anchors when they leave room, else at
     /// the right edge, vertically next to them.
     fn place_card(&self) -> (f64, f64) {
-        let (sw, sh) = (self.width as f64, self.height as f64);
+        let (sw, sh) = (f64::from(self.width), f64::from(self.height));
         let h = self.card_h.target();
-        let bounds = self
-            .anchors
-            .iter()
-            .map(|d| d.anchor.bounds())
-            .reduce(|a, b| a.union(&b));
+        let bounds = self.anchors.iter().map(|d| d.anchor.bounds()).reduce(|a, b| a.union(&b));
         let Some(b) = bounds else {
             // Nothing to point at: centred, a third of the way down, like a
             // launcher.
@@ -295,29 +283,32 @@ impl View {
     /// Everything drawn this frame, for damage tracking.
     pub fn bounds(&self) -> Option<Rect> {
         let anchors = self.anchors.iter().map(|d| d.anchor.bounds().inflate(40.0));
-        self.card_rect()
-            .map(|r| r.inflate(MARGIN + 12.0))
-            .into_iter()
-            .chain(anchors)
-            .reduce(|a, b| a.union(&b))
+        self.card_rect().map(|r| r.inflate(12.0)).into_iter().chain(anchors).reduce(|a, b| a.union(&b))
+    }
+
+    pub fn anchor_count(&self) -> usize {
+        self.anchors.len()
+    }
+
+    /// The panel is showing `unsupported:` or parse-issue notes.
+    pub fn panel_issues(&self) -> bool {
+        self.panel.as_ref().is_some_and(Surface::has_issues)
     }
 
     /// Press the panel at screen point `(x, y)`.
-    pub fn press_at(&self, x: f64, y: f64) -> Result<Press, String> {
-        let (Some(card), Some(panel)) =
-            (self.card_rect().filter(|r| r.contains(x, y)), &self.panel)
-        else {
+    pub fn press_at(&mut self, x: f64, y: f64) -> Result<Press, String> {
+        let (Some(card), Some(panel)) = (self.card_rect().filter(|r| r.contains(x, y)), &mut self.panel) else {
             return Ok(Press::Outside);
         };
-        match panel.hit(x - card.x, y - card.y) {
+        let events = panel.press(x - card.x, y - card.y);
+        self.retarget_height();
+        match events.into_iter().next() {
             None => Ok(Press::Card),
-            Some(Action::Send(m)) if m.is_empty() => {
+            Some(e) if e.kind == "continue_conversation" && e.message.is_empty() => {
                 Err("that button's message hasn't arrived yet".into())
             }
-            Some(Action::Send(m)) => Ok(Press::ToAssistant(m.clone())),
-            Some(Action::Unsupported(names)) => Err(format!(
-                "the button runs `{names}`; the overlay only runs @ToAssistant"
-            )),
+            Some(e) if e.kind == "continue_conversation" => Ok(Press::ToAssistant(e.message)),
+            Some(e) => Err(format!("the button runs `{}`; the overlay only runs @ToAssistant", e.kind)),
         }
     }
 
@@ -341,22 +332,18 @@ impl View {
         }
         if let (Some(rect), Some(panel)) = (self.card_rect(), &self.panel) {
             let alpha = self.card_alpha.value().clamp(0.0, 1.0) as f32;
-            let (w, h) = (
-                (rect.w + 2.0 * MARGIN).ceil() as u32,
-                (rect.h + 2.0 * MARGIN).ceil() as u32,
-            );
-            let mut card = Pixmap::new(w, h).expect("panel is non-empty");
-            paint_svg(&panel.svg(rect.h), &mut card, 0.0, 0.0)?;
+            let full = panel.frame(None)?;
+            // The panel grows with a spring; show only what has opened so far.
+            let shown = IntRect::from_xywh(0, 0, full.width(), (rect.h.ceil() as u32).clamp(1, full.height()))
+                .and_then(|r| full.clone_rect(r))
+                .ok_or("the panel has no area")?;
             // Rises 8px into place as it fades in.
-            let rise = (1.0 - alpha) * 8.0;
+            let rise = f64::from((1.0 - alpha) * 8.0);
             layer.draw_pixmap(
-                (rect.x - MARGIN) as i32,
-                (rect.y - MARGIN + rise as f64) as i32,
-                card.as_ref(),
-                &PixmapPaint {
-                    opacity: alpha,
-                    ..PixmapPaint::default()
-                },
+                rect.x as i32,
+                (rect.y + rise) as i32,
+                shown.as_ref(),
+                &PixmapPaint { opacity: alpha, ..PixmapPaint::default() },
                 Transform::identity(),
                 None,
             );
@@ -365,11 +352,7 @@ impl View {
             0,
             0,
             layer.as_ref(),
-            &PixmapPaint {
-                opacity,
-                quality: FilterQuality::Nearest,
-                ..PixmapPaint::default()
-            },
+            &PixmapPaint { opacity, quality: FilterQuality::Nearest, ..PixmapPaint::default() },
             Transform::identity(),
             None,
         );
@@ -480,7 +463,6 @@ pub enum Press {
 mod tests {
     use super::*;
     use crate::anchors::Point;
-    use crate::lang;
 
     fn alpha_at(p: &Pixmap, x: u32, y: u32) -> u8 {
         p.pixel(x, y).unwrap().alpha()
@@ -597,14 +579,9 @@ mod tests {
 
     #[test]
     fn to_assistant_button_returns_its_message() {
-        let root = lang::parse(
-            "root = Card([TextContent(\"Wi-Fi is off.\"), Buttons([Button(\"Next step\", @ToAssistant(\"show me the next step\"))])])",
-            true,
-        )
-        .unwrap()
-        .unwrap();
+        let reply = "root = Card([TextContent(\"Wi-Fi is off.\"), Buttons([Button(\"Next step\", Action([@ToAssistant(\"show me the next step\")]))])])";
         let mut v = View::new(1280, 720);
-        v.show_reply(&root, true).unwrap();
+        v.show_reply(reply, true).unwrap();
         v.settle();
         let card = v.card_rect().unwrap();
         // The button row sits under the text, at the panel's left padding.

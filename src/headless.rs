@@ -60,14 +60,14 @@ pub fn render(opts: &RenderOptions) -> Result<usize, String> {
     }
     let chars: Vec<char> = reply.chars().collect();
     for chunk in chars.chunks(opts.chars_per_frame.max(1)) {
-        if let Some(tree) = source.push(&chunk.iter().collect::<String>()) {
-            view.show_reply(&tree, false)?;
+        if let Some(reply) = source.push(&chunk.iter().collect::<String>()) {
+            view.show_reply(&reply, false)?;
         }
         view.advance(dt);
         write(&view)?;
     }
-    let tree = source.finish()?;
-    view.show_reply(&tree, true)?;
+    let reply = source.finish()?;
+    view.show_reply(&reply, true)?;
     let mut settle = 0;
     while view.advance(dt) && settle < opts.fps * 5 {
         write(&view)?;

@@ -248,9 +248,9 @@ mod tests {
     fn the_prompt_example_is_a_valid_reply() {
         let prompt = system_prompt(1920, 1080);
         let example = prompt.split("Example:\n").nth(1).unwrap();
-        let root = crate::lang::parse(example, true).unwrap().unwrap();
-        let (anchors, panel) = crate::anchors::split(&root, true).unwrap();
-        assert_eq!(anchors.len(), 2);
-        crate::panel::Panel::layout(&panel.unwrap(), crate::view::CARD_W).unwrap();
+        let mut view = crate::view::View::new(1920, 1080);
+        view.show_reply(example, true).unwrap();
+        assert_eq!(view.anchor_count(), 2);
+        assert!(view.card_rect().is_some() && !view.panel_issues());
     }
 }
