@@ -457,12 +457,16 @@ impl View {
                 AnchorShape::Step { n, at, text } => {
                     let scale = p.max(0.0);
                     let tw = text.chars().count() as f64 * 7.8 + 24.0;
+                    // Callouts near the right edge go on the marker's left so
+                    // they stay readable.
+                    let left = at.x + 22.0 + tw > self.width as f64 - 8.0;
+                    let bx = if left { at.x - 22.0 - tw } else { at.x + 22.0 };
                     let _ = write!(
                         s,
                         r##"<g opacity="{fade:.3}"><rect x="{:.1}" y="{:.1}" width="{tw:.1}" height="28" rx="8" fill="#10161c" fill-opacity="0.92" stroke="{accent}" stroke-opacity="0.5"/><text x="{:.1}" y="{:.1}" font-size="14" font-weight="500" fill="#e8eef2">{}</text></g><g transform="translate({:.1} {:.1}) scale({scale:.3})"><circle r="15" fill="{accent}" stroke="#081218" stroke-opacity="0.5" stroke-width="2"/><text y="5" text-anchor="middle" font-size="15" font-weight="700" fill="{on}">{n}</text></g>"##,
-                        at.x + 22.0,
+                        bx,
                         at.y - 14.0,
-                        at.x + 34.0,
+                        bx + 12.0,
                         at.y + 5.0,
                         esc(text),
                         at.x,

@@ -72,12 +72,12 @@ impl Anchor {
                 let y = from.y.min(to.y);
                 Rect { x, y, w: (from.x - to.x).abs(), h: (from.y - to.y).abs() }
             }
-            AnchorShape::Step { at, text, .. } => Rect {
-                x: at.x - 16.0,
-                y: at.y - 16.0,
-                w: 32.0 + 16.0 + text.chars().count() as f64 * 8.0 + 24.0,
-                h: 32.0,
-            },
+            // The callout may sit on either side of the marker (it flips
+            // near the right edge), so cover both.
+            AnchorShape::Step { at, text, .. } => {
+                let reach = 22.0 + text.chars().count() as f64 * 8.0 + 24.0;
+                Rect { x: at.x - reach, y: at.y - 16.0, w: 2.0 * reach, h: 32.0 }
+            }
         }
     }
 }

@@ -57,7 +57,8 @@ Screen anchors (extra leaf components; coordinates are pixels in the screenshot,
 - step {{n*, x*, y*, text*}}: a numbered marker at (x, y) with a one-line instruction.\n\
 Put the anchors first in the page so they appear before the text. Everything that is not an anchor \
 becomes a card that floats next to the anchors, so keep it short: a header, one or two lines of text, \
-and at most a few buttons.\n\n\
+and at most a few buttons. A text line does not wrap and is cut at about 48 characters: \
+split longer sentences into several text nodes.\n\n\
 Buttons continue the conversation: give them \
 \"actions\": [{{\"on\": \"press\", \"action\": {{\"kind\": \"invoke_registered_command\", \"command_id\": \"{cmd}\", \
 \"args\": {{\"message\": \"what the user is asking by pressing it\"}}}}}}]. No other command exists. \
