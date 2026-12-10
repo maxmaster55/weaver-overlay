@@ -8,10 +8,9 @@ use std::fmt::Write as _;
 
 use openui_lang::parser::{parse, ParseResult};
 use openui_lang::runtime::Runtime;
-use openui_native::node::esc;
 use openui_native::text::{fonts, Weight, FAMILY, TRACKING_EM};
 use openui_native::theme as tok;
-use openui_native::{motion, paint_svg, NoTools, Surface};
+use openui_native::{esc, motion, paint_svg, NoTools, Surface};
 use resvg::tiny_skia::{self, BlendMode, FilterQuality, Paint, Pattern, Pixmap, PixmapMut, SpreadMode, Transform};
 use weaver_motion::Animated;
 
@@ -382,9 +381,9 @@ impl View {
             return Ok(String::new());
         }
         let f = fonts()?;
-        let accent = tok::ACCENT.0;
-        let on = tok::ON_ACCENT.0;
-        let surface = tok::SURFACE.0;
+        let accent = tok::ACCENT.hex();
+        let on = tok::ON_ACCENT.hex();
+        let surface = tok::SURFACE.hex();
         let mut s = String::new();
         write!(
             s,
