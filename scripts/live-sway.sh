@@ -26,7 +26,7 @@ bar {
     position top
     status_command while date +'%a %H:%M'; do sleep 20; done
 }
-exec foot --title demo sh -c 'echo "weaver-overlay nested-sway test"; uname -a; exec sleep infinity'
+exec foot --title demo sh -c 'echo "weaver-overlay nested-sway test"; exec sleep infinity'
 EOF
 
 before=$(ls "$XDG_RUNTIME_DIR" | grep -E '^wayland-[0-9]+$' || true)
