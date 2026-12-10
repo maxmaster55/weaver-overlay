@@ -42,12 +42,13 @@ pub enum Card {
     /// A reply (streaming or complete); its parse goes straight to the panel.
     Reply,
     /// Asking before a PC action runs: what will happen, in plain words.
-    Permit { action: String },
+    /// `detail` is the exact command or file (a label and a code block).
+    Permit { action: String, detail: Option<(String, String)> },
     Error(String),
 }
 
 /// Example questions on an empty prompt.
-pub const EXAMPLES: &[&str] = &["What am I looking at?", "Explain the selected text", "Help me fix this error"];
+pub const EXAMPLES: &[&str] = &["What's the weather?", "What am I looking at?", "Make me a bouncing-ball animation"];
 
 /// A string literal in OpenUI Lang (JSON's string syntax).
 fn lit(s: &str) -> String {
@@ -106,9 +107,13 @@ impl Card {
                 lit(question),
                 hint(progress.as_deref().unwrap_or("Looking at your screen…"))
             )),
-            Card::Permit { action } => Some(format!(
-                "root = Card([CardHeader(\"Allow this action?\", \"weaver-overlay wants to control your PC\"), TextContent({}), Buttons([{}, {}, {}]), {}]){}{}{}",
-                lit(action),
+            Card::Permit { action, detail } => Some(format!(
+                "root = Card([CardHeader({}, \"weaver-overlay wants to control your PC\"), {}, Buttons([{}, {}, {}]), {}]){}{}{}",
+                lit(if detail.is_some() { "Allow this command?" } else { "Allow this action?" }),
+                match detail {
+                    Some((label, code)) => format!("Callout(\"neutral\", {}, {})", lit(label), lit(code)),
+                    None => format!("TextContent({})", lit(action)),
+                },
                 control("once", "Allow once", "primary"),
                 control("task", "Allow for this task", "secondary"),
                 control("deny", "Deny", "tertiary"),
@@ -768,7 +773,7 @@ mod tests {
     #[test]
     fn permit_card_and_example_chips_parse() {
         let mut v = View::new(1280, 720);
-        v.set(Card::Permit { action: "Click at (812, 440)".into() }, vec![]).unwrap();
+        v.set(Card::Permit { action: "Click at (812, 440)".into(), detail: None }, vec![]).unwrap();
         v.settle();
         assert!(v.card_rect().is_some());
         v.set(

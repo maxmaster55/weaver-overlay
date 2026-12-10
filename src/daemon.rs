@@ -112,6 +112,8 @@ enum ModelMsg {
     Token(String),
     Done,
     Failed(String),
+    /// A command or file write finished, with its report.
+    Ran(String),
 }
 
 struct Request2 {
@@ -125,6 +127,8 @@ pub struct Daemon {
     state: State,
     source: Option<UiSource>,
     request: Option<Request2>,
+    /// The running command or file write, so Escape can kill it.
+    running: Option<Request2>,
     generation: u64,
     tx: Sender<(u64, ModelMsg)>,
     rx: Receiver<(u64, ModelMsg)>,
@@ -182,6 +186,7 @@ impl Daemon {
             state: State::idle(),
             source: None,
             request: None,
+            running: None,
             generation: 0,
             tx,
             rx,
@@ -317,6 +322,13 @@ impl Daemon {
     }
 
     fn on_model(&mut self, generation: u64, msg: ModelMsg) -> Result<(), String> {
+        if let ModelMsg::Ran(report) = msg {
+            if self.running.as_ref().map(|r| r.generation) != Some(generation) {
+                return Ok(());
+            }
+            self.running = None;
+            return self.event(Event::Ran(report));
+        }
         // A cancelled request may still deliver what it had already read.
         if self.request.as_ref().map(|r| r.generation) != Some(generation) {
             return Ok(());
@@ -334,6 +346,7 @@ impl Daemon {
                 self.request = None;
                 self.event(Event::AskFailed(e))
             }
+            ModelMsg::Ran(_) => Ok(()),
         }
     }
 
@@ -445,6 +458,16 @@ impl Daemon {
                 self.dirty = true;
                 Ok(None)
             }
+            Effect::Run(action) => {
+                self.spawn_run(action);
+                Ok(None)
+            }
+            Effect::KillRun => {
+                if let Some(r) = self.running.take() {
+                    r.cancel.store(true, Ordering::Relaxed);
+                }
+                Ok(None)
+            }
             Effect::Act(action) => {
                 let result = self.backend.act(&action);
                 if result.is_ok() {
@@ -453,6 +476,24 @@ impl Daemon {
                 Ok(Some(Event::Acted(result)))
             }
         }
+    }
+
+    /// Run a command or file write on its own thread; it reports `Ran`.
+    fn spawn_run(&mut self, action: PcAction) {
+        self.generation += 1;
+        let generation = self.generation;
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.running = Some(Request2 { generation, cancel: cancel.clone() });
+        let tx = self.tx.clone();
+        let wake = self.wake_tx.try_clone().expect("dup of a socketpair end");
+        std::thread::spawn(move || {
+            let report = crate::exec::run(&action, &cancel);
+            if tx.send((generation, ModelMsg::Ran(report))).is_ok() {
+                if let Err(e) = (&wake).write(&[1]) {
+                    eprintln!("weaver-overlay: waking the daemon: {e}");
+                }
+            }
+        });
     }
 
     fn spawn_request(&mut self, turns: Vec<Turn>) {
@@ -561,9 +602,14 @@ impl Daemon {
                     vec![],
                 )
             }
+            State::Running { action, .. } => {
+                let q = self.state.question().unwrap_or_default().to_owned();
+                self.view.set(Card::Thinking { question: q, progress: Some(format!("{} · Esc to stop", action.describe())) }, vec![])
+            }
             State::Permitting { action, .. } => self.view.set(
                 Card::Permit {
                     action: action.describe(),
+                    detail: action.detail(),
                 },
                 action_anchors(action),
             ),

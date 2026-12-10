@@ -960,6 +960,7 @@ impl Control for Wayland {
                     .map_err(|e| format!("open_url: xdg-open: {e}"))?;
                 Ok(())
             }
+            other => Err(format!("{} is not a desktop action", other.describe())),
         }
     }
 

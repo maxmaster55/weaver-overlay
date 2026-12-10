@@ -7,7 +7,8 @@ use openui_lang::parser::ParseResult;
 use openui_lang::value::Value;
 
 /// The tools the model can name in `Mutation(tool, args)`.
-pub const TOOLS: &[&str] = &["paste_text", "press_keys", "click", "scroll", "open_url"];
+pub const TOOLS: &[&str] =
+    &["paste_text", "press_keys", "click", "scroll", "open_url", "run_command", "write_file", "look_at_screen"];
 
 /// The overlay's own controls (permission and prompt cards). Never accepted
 /// from a model reply.
@@ -37,6 +38,33 @@ pub enum PcAction {
     /// `dy` notches; positive scrolls down.
     Scroll { x: i32, y: i32, dy: i32 },
     OpenUrl(String),
+    /// `sh -c cmd` in `cwd` (default `$HOME`); not a desktop action.
+    Run { cmd: String, cwd: Option<String> },
+    /// Write `content` to `path` (already expanded and checked by [`checked_path`]).
+    WriteFile { path: String, content: String },
+    /// Capture the screen and send it with the next turn. Read-only: needs no permission.
+    LookAtScreen,
+}
+
+/// `~` expanded and the result kept under `$HOME` or `/tmp`.
+pub fn checked_path(path: &str, home: &str) -> Result<String, String> {
+    let full = match path.strip_prefix('~') {
+        Some(rest) if rest.is_empty() || rest.starts_with('/') => format!("{home}{rest}"),
+        _ => path.to_owned(),
+    };
+    let p = std::path::Path::new(&full);
+    let inside = |root: &str| !root.is_empty() && p.starts_with(root);
+    if !p.is_absolute() || p.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+        return Err(format!("write_file: `{path}` must be an absolute or ~ path without `..`"));
+    }
+    if !(inside(home) || inside("/tmp")) || p == std::path::Path::new(home) {
+        return Err(format!("write_file: `{path}` is outside your home folder and /tmp"));
+    }
+    Ok(full)
+}
+
+fn home() -> String {
+    std::env::var("HOME").unwrap_or_default()
 }
 
 fn field<'a>(args: &'a Value, key: &str) -> Option<&'a Value> {
@@ -94,6 +122,18 @@ impl PcAction {
                 }
                 Ok(PcAction::OpenUrl(url))
             }
+            "run_command" => Ok(PcAction::Run {
+                cmd: text(tool, args, "cmd")?,
+                cwd: field(args, "cwd").map(|_| text(tool, args, "cwd")).transpose()?,
+            }),
+            "write_file" => Ok(PcAction::WriteFile {
+                path: checked_path(&text(tool, args, "path")?, &home())?,
+                content: match field(args, "content") {
+                    Some(Value::Str(s)) => s.clone(),
+                    other => return Err(format!("write_file: `content` must be a string, got {other:?}")),
+                },
+            }),
+            "look_at_screen" => Ok(PcAction::LookAtScreen),
             other => Err(format!("unknown PC action `{other}` (the tools are {})", TOOLS.join(", "))),
         }
     }
@@ -121,6 +161,33 @@ impl PcAction {
                 format!("Scroll {dir} {} at ({x}, {y})", dy.abs())
             }
             PcAction::OpenUrl(url) => format!("Open {url} in your browser"),
+            PcAction::Run { cmd, .. } => format!("Running: {}", first_line(cmd, 80)),
+            PcAction::WriteFile { path, .. } => format!("Writing {path}"),
+            PcAction::LookAtScreen => "Looking at your screen…".into(),
+        }
+    }
+
+    /// Whether it drives the desktop (so the overlay hides and the next turn gets a screenshot).
+    pub fn is_gui(&self) -> bool {
+        !matches!(self, PcAction::Run { .. } | PcAction::WriteFile { .. } | PcAction::LookAtScreen)
+    }
+
+    /// The exact command or file for the permission card's code block.
+    pub fn detail(&self) -> Option<(String, String)> {
+        match self {
+            PcAction::Run { cmd, cwd } => Some((
+                format!("Run a command in {}", cwd.as_deref().unwrap_or("~")),
+                format!("$ {cmd}"),
+            )),
+            PcAction::WriteFile { path, content } => {
+                let lines: Vec<&str> = content.lines().collect();
+                let mut head: String = lines.iter().take(8).copied().collect::<Vec<_>>().join("\n");
+                if lines.len() > 8 {
+                    head.push_str(&format!("\n… ({} more lines)", lines.len() - 8));
+                }
+                Some((format!("Write {path} ({} bytes)", content.len()), head))
+            }
+            _ => None,
         }
     }
 
@@ -131,6 +198,12 @@ impl PcAction {
             _ => None,
         }
     }
+}
+
+fn first_line(s: &str, max: usize) -> String {
+    let line = s.lines().next().unwrap_or_default();
+    let short: String = line.chars().take(max).collect();
+    if short.len() < s.len() { format!("{short}…") } else { short }
 }
 
 /// A literal argument (`{x: 1, text: "hi"}`): the planned `next` step is read
@@ -232,8 +305,24 @@ mod tests {
         assert_eq!(keys.describe(), "Press ctrl+s");
         assert!(PcAction::from_tool("press_keys", &obj(&[("keys", Value::Str("ctrl+nope".into()))])).is_err());
         assert!(PcAction::from_tool("run_shell", &obj(&[])).is_err());
+        let run = PcAction::from_tool("run_command", &obj(&[("cmd", Value::Str("ls -la".into()))])).unwrap();
+        assert_eq!(run, PcAction::Run { cmd: "ls -la".into(), cwd: None });
+        assert!(!run.is_gui() && click.is_gui());
+        assert_eq!(run.describe(), "Running: ls -la");
+        assert_eq!(PcAction::from_tool("look_at_screen", &obj(&[])).unwrap(), PcAction::LookAtScreen);
         assert!(PcAction::from_tool("open_url", &obj(&[("url", Value::Str("file:///etc/passwd".into()))])).is_err());
         assert!(PcAction::from_tool("click", &obj(&[("x", Value::Num(1.0))])).is_err());
+    }
+
+    #[test]
+    fn write_paths_stay_home_or_tmp() {
+        assert_eq!(checked_path("~/anim/index.html", "/home/u").unwrap(), "/home/u/anim/index.html");
+        assert_eq!(checked_path("/tmp/x.txt", "/home/u").unwrap(), "/tmp/x.txt");
+        for bad in ["/etc/passwd", "~/../../etc/x", "rel.txt", "/home/uu/x", "~"] {
+            assert!(checked_path(bad, "/home/u").is_err(), "{bad}");
+        }
+        let w = PcAction::WriteFile { path: "/tmp/a".into(), content: "l1\nl2".into() };
+        assert_eq!(w.detail().unwrap().1, "l1\nl2");
     }
 
     #[test]

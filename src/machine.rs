@@ -61,8 +61,23 @@ pub enum Keyboard {
 pub enum AfterCapture {
     /// Show the prompt input and wait for a question.
     Prompt,
-    /// Ask this right away.
+    /// Ask this right away; the screenshot goes along only if
+    /// [`needs_screen`] says the question is about the screen.
     Ask(String),
+    /// Ask this with the screenshot (after `look_at_screen` or a desktop action).
+    Look(String),
+}
+
+/// A cheap guess whether a question is about what is on screen. Everything
+/// else is asked text-only; the model can still call `look_at_screen`.
+pub fn needs_screen(question: &str) -> bool {
+    let q = format!(" {} ", question.to_lowercase().replace(|c: char| !c.is_alphanumeric() && c != '\'', " "));
+    const PHRASES: &[&str] = &[
+        " screen", " this window", " this error", " this page", " this dialog", " this app", " looking at",
+        " see here", " on here", " selected", " click", " button", " where is", " where do i", " what s this",
+        " what is this", " this icon", " this menu", " the menu", " my desktop", " this tab",
+    ];
+    PHRASES.iter().any(|p| q.contains(p))
 }
 
 /// How far the user has let a task go without asking again.
@@ -119,6 +134,8 @@ pub enum State {
     Permitting { turns: Vec<Turn>, action: PcAction, task: Task },
     /// The overlay is hidden and `action` runs on the desktop.
     Acting { turns: Vec<Turn>, action: PcAction, task: Task },
+    /// A command or file write runs in the background; the overlay stays up.
+    Running { turns: Vec<Turn>, action: PcAction, task: Task },
     /// The overlay is fading out.
     Dismissing { turns: Vec<Turn> },
     /// Something failed; the message stays on screen until Escape.
@@ -146,6 +163,8 @@ pub enum Event {
     Permit(Permit),
     /// The action ran (and the desktop had a moment to react).
     Acted(Result<(), String>),
+    /// A command or file write finished; its report for the model.
+    Ran(String),
     /// "New chat" in the prompt.
     NewChat,
     FadedOut { now: Instant },
@@ -169,6 +188,10 @@ pub enum Effect {
     FadeOut,
     /// Run the action on the desktop, wait for it to settle, then report `Acted`.
     Act(PcAction),
+    /// Start a command or file write off the UI thread; it reports `Ran`.
+    Run(PcAction),
+    /// Kill the running command.
+    KillRun,
 }
 
 impl State {
@@ -187,6 +210,7 @@ impl State {
             | State::Showing { turns }
             | State::Permitting { turns, .. }
             | State::Acting { turns, .. }
+            | State::Running { turns, .. }
             | State::Dismissing { turns }
             | State::Error { turns, .. } => turns,
         }
@@ -202,6 +226,7 @@ impl State {
             | State::Showing { turns }
             | State::Permitting { turns, .. }
             | State::Acting { turns, .. }
+            | State::Running { turns, .. }
             | State::Dismissing { turns }
             | State::Error { turns, .. } => turns,
         }
@@ -237,7 +262,7 @@ impl State {
             State::Capturing { task, .. } | State::Asking { task, .. } | State::Streaming { task, .. } => {
                 task.as_ref()
             }
-            State::Permitting { task, .. } | State::Acting { task, .. } => Some(task),
+            State::Permitting { task, .. } | State::Acting { task, .. } | State::Running { task, .. } => Some(task),
             _ => None,
         }
     }
@@ -258,12 +283,18 @@ fn continued(state: State, now: Instant) -> Vec<Turn> {
     if stale {
         return Vec::new();
     }
+    let unanswered = matches!(state, State::Asking { .. } | State::Streaming { .. } | State::Error { .. });
     let mut turns = state.into_turns();
-    // Only an asked question carries a shot; notes like "I denied…" don't.
-    if matches!(turns.last(), Some(Turn::User { shot: Some(_), .. })) {
-        turns.pop();
+    if unanswered {
+        drop_unanswered(&mut turns);
     }
     turns
+}
+
+fn drop_unanswered(turns: &mut Vec<Turn>) {
+    if matches!(turns.last(), Some(Turn::User { .. })) {
+        turns.pop();
+    }
 }
 
 /// Capture and then prompt or ask, keeping `turns`.
@@ -280,21 +311,28 @@ fn restart(question: Option<String>, turns: Vec<Turn>, was_asking: bool) -> (Sta
     (State::Capturing { turns, then, task: None }, effects)
 }
 
-fn ask(mut turns: Vec<Turn>, text: String, shot: Shot, selection: Option<String>, task: Option<Task>) -> (State, Vec<Effect>) {
+fn ask(
+    mut turns: Vec<Turn>,
+    text: String,
+    shot: Option<Shot>,
+    selection: Option<String>,
+    task: Option<Task>,
+) -> (State, Vec<Effect>) {
     for turn in &mut turns {
         if let Turn::User { shot, .. } = turn {
             *shot = None;
         }
     }
-    turns.push(Turn::User { text, shot: Some(shot), selection });
+    turns.push(Turn::User { text, shot, selection });
     let effects = vec![Effect::ShowOverlay(Keyboard::OnDemand), Effect::Ask { turns: turns.clone() }];
     (State::Asking { turns, task }, effects)
 }
 
-fn dismiss(turns: Vec<Turn>, was_asking: bool) -> (State, Vec<Effect>) {
+fn dismiss(mut turns: Vec<Turn>, was_asking: bool) -> (State, Vec<Effect>) {
     let mut effects = Vec::new();
     if was_asking {
         effects.push(Effect::CancelAsk);
+        drop_unanswered(&mut turns);
     }
     effects.push(Effect::FadeOut);
     (State::Dismissing { turns }, effects)
@@ -303,6 +341,7 @@ fn dismiss(turns: Vec<Turn>, was_asking: bool) -> (State, Vec<Effect>) {
 /// Ask for permission, or act right away when the task already has it.
 fn propose(turns: Vec<Turn>, action: PcAction, task: Task) -> (State, Vec<Effect>) {
     match task.consent {
+        _ if action == PcAction::LookAtScreen => act(turns, action, task),
         Consent::WholeTask => act(turns, action, task),
         Consent::PerAction => (State::Permitting { turns, action, task }, vec![Effect::ShowOverlay(Keyboard::Exclusive)]),
     }
@@ -311,6 +350,14 @@ fn propose(turns: Vec<Turn>, action: PcAction, task: Task) -> (State, Vec<Effect
 fn act(turns: Vec<Turn>, action: PcAction, mut task: Task) -> (State, Vec<Effect>) {
     task.steps += 1;
     task.doing = action.describe();
+    if action == PcAction::LookAtScreen {
+        let then = AfterCapture::Look("Here is my screen now. Continue.".into());
+        return (State::Capturing { turns, then, task: Some(task) }, vec![Effect::HideOverlay, Effect::Capture { selection: false }]);
+    }
+    if !action.is_gui() {
+        let effects = vec![Effect::ShowOverlay(Keyboard::OnDemand), Effect::Run(action.clone())];
+        return (State::Running { turns, action, task }, effects);
+    }
     let effects = vec![Effect::HideOverlay, Effect::Act(action.clone())];
     (State::Acting { turns, action, task }, effects)
 }
@@ -350,7 +397,11 @@ pub fn reduce(state: State, event: Event) -> (State, Vec<Effect>) {
                 S::Interacting { turns, shot: Some(shot), input: String::new(), selection },
                 vec![Effect::ShowOverlay(Keyboard::Exclusive)],
             ),
-            AfterCapture::Ask(question) => ask(turns, question, shot, selection, task),
+            AfterCapture::Ask(question) => {
+                let shot = needs_screen(&question).then_some(shot);
+                ask(turns, question, shot, selection, task)
+            }
+            AfterCapture::Look(text) => ask(turns, text, Some(shot), selection, task),
         },
         (S::Capturing { turns, .. }, Event::CaptureFailed(message)) => {
             (S::Error { message, turns }, vec![Effect::ShowOverlay(Keyboard::OnDemand)])
@@ -401,10 +452,7 @@ pub fn reduce(state: State, event: Event) -> (State, Vec<Effect>) {
         }
         (S::Asking { turns, .. } | S::Streaming { turns, .. }, Event::Key(Key::Escape)) => dismiss(turns, true),
 
-        (S::Showing { turns }, Event::Pressed { message }) => (
-            S::Capturing { turns, then: AfterCapture::Ask(message), task: None },
-            vec![Effect::HideOverlay, Effect::Capture { selection: false }],
-        ),
+        (S::Showing { turns }, Event::Pressed { message }) => send(turns, None, message, None),
         (S::Showing { turns }, Event::Requested(action)) => propose(turns, action, Task::new()),
         (S::Showing { turns }, Event::Key(Key::Char(c))) => (
             S::Interacting { turns, shot: None, input: c.to_string(), selection: None },
@@ -428,9 +476,20 @@ pub fn reduce(state: State, event: Event) -> (State, Vec<Effect>) {
                 task.doing
             );
             (
-                S::Capturing { turns, then: AfterCapture::Ask(next), task: Some(task) },
+                S::Capturing { turns, then: AfterCapture::Look(next), task: Some(task) },
                 vec![Effect::HideOverlay, Effect::Capture { selection: false }],
             )
+        }
+        (S::Running { turns, task, .. }, Event::Ran(report)) => {
+            let text = format!("{report}\n\n(Continue with the next step, or reply without `next` if the task is finished.)");
+            ask(turns, text, None, None, Some(task))
+        }
+        (S::Running { turns, action, .. }, Event::Key(Key::Escape)) => {
+            let mut turns = turns;
+            turns.push(Turn::said(format!("(I stopped it: {}.)", action.describe())));
+            let (s, mut fx) = dismiss(turns, false);
+            fx.insert(0, Effect::KillRun);
+            (s, fx)
         }
         (S::Acting { turns, action, .. }, Event::Acted(Err(e))) => (
             S::Error { message: format!("{} failed: {e}", action.describe()), turns },
@@ -443,10 +502,12 @@ pub fn reduce(state: State, event: Event) -> (State, Vec<Effect>) {
     }
 }
 
-/// Ask what was typed: with the prompt's shot, or a fresh one for a follow-up.
+/// Ask what was typed: text-only unless it is about the screen; then with
+/// the prompt's shot, or a fresh one for a follow-up.
 fn send(turns: Vec<Turn>, shot: Option<Shot>, input: String, selection: Option<String>) -> (State, Vec<Effect>) {
     match shot {
-        Some(shot) => ask(turns, input, shot, selection, None),
+        _ if !needs_screen(&input) => ask(turns, input, None, selection, None),
+        Some(shot) => ask(turns, input, Some(shot), selection, None),
         None => (
             State::Capturing { turns, then: AfterCapture::Ask(input), task: None },
             vec![Effect::HideOverlay, Effect::Capture { selection: false }],
