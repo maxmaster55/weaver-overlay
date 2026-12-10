@@ -125,6 +125,17 @@ pub fn rgba_to_bgra(src: &[u8], dst: &mut [u8]) {
 
 /// An opaque BGRX/BGRA screen image to an RGBA pixmap.
 pub fn bgrx_to_pixmap(src: &[u8], width: u32, height: u32, stride: usize) -> Result<Pixmap, String> {
+    to_pixmap(src, width, height, stride, [2, 1, 0])
+}
+
+/// Like [`bgrx_to_pixmap`] for R,G,B,X byte order (wl_shm XBGR8888).
+pub fn rgbx_to_pixmap(src: &[u8], width: u32, height: u32, stride: usize) -> Result<Pixmap, String> {
+    to_pixmap(src, width, height, stride, [0, 1, 2])
+}
+
+/// Copy opaque 32-bit rows into a pixmap; `order[i]` is the source byte of
+/// channel i (R, G, B).
+fn to_pixmap(src: &[u8], width: u32, height: u32, stride: usize, order: [usize; 3]) -> Result<Pixmap, String> {
     let mut px = Pixmap::new(width, height).ok_or("the screen has zero size")?;
     let row = width as usize * 4;
     if src.len() < stride * (height as usize - 1) + row {
@@ -135,9 +146,9 @@ pub fn bgrx_to_pixmap(src: &[u8], width: u32, height: u32, stride: usize) -> Res
         let s = &src[y * stride..y * stride + row];
         let d = &mut dst[y * row..(y + 1) * row];
         for (s, d) in s.as_chunks::<4>().0.iter().zip(d.as_chunks_mut::<4>().0.iter_mut()) {
-            d[0] = s[2];
-            d[1] = s[1];
-            d[2] = s[0];
+            d[0] = s[order[0]];
+            d[1] = s[order[1]];
+            d[2] = s[order[2]];
             d[3] = 255;
         }
     }
@@ -156,6 +167,14 @@ pub fn clamp_damage(damage: Rect, width: u32, height: u32) -> Option<(u32, u32, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn both_byte_orders_become_rgba() {
+        let bgrx = bgrx_to_pixmap(&[30, 20, 10, 0], 1, 1, 4).unwrap();
+        let rgbx = rgbx_to_pixmap(&[10, 20, 30, 0], 1, 1, 4).unwrap();
+        assert_eq!(bgrx.data(), &[10, 20, 30, 255]);
+        assert_eq!(rgbx.data(), bgrx.data());
+    }
 
     #[test]
     fn detect_prefers_wayland_and_fails_without_display() {

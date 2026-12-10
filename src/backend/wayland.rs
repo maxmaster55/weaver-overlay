@@ -39,7 +39,7 @@ use xkbcommon_dl::{
     XkbCommon,
 };
 
-use super::{bgrx_to_pixmap, clamp_damage, rgba_to_bgra, Backend, Input, Trigger};
+use super::{bgrx_to_pixmap, clamp_damage, rgba_to_bgra, rgbx_to_pixmap, Backend, Input, Trigger};
 use crate::anchors::Rect;
 use crate::machine::{Key, Keyboard};
 
@@ -391,10 +391,17 @@ impl Wayland {
             }
         }
         let (format, w, h, stride) = self.st.copy.shm.expect("loop waits for it");
-        if !matches!(format, WEnum::Value(wl_shm::Format::Xrgb8888 | wl_shm::Format::Argb8888)) {
-            frame.destroy();
-            return Err(format!("Wayland: screencopy offers {format:?}; only XRGB8888/ARGB8888 are supported"));
-        }
+        // GL renderers read back in RGBA order (XBGR8888 in wl_shm terms).
+        let bgr_order = match format {
+            WEnum::Value(wl_shm::Format::Xrgb8888 | wl_shm::Format::Argb8888) => false,
+            WEnum::Value(wl_shm::Format::Xbgr8888 | wl_shm::Format::Abgr8888) => true,
+            other => {
+                frame.destroy();
+                return Err(format!(
+                    "Wayland: screencopy offers {other:?}; only XRGB8888/ARGB8888/XBGR8888/ABGR8888 are supported"
+                ));
+            }
+        };
         let size = stride as usize * h as usize;
         let mut file = ShmFile::new(size)?;
         let pool = self.shm.create_pool(file.fd.as_fd(), size as i32, &self.qh, ());
@@ -413,7 +420,11 @@ impl Wayland {
         if self.st.copy.failed {
             return Err("Wayland: the screen copy failed".into());
         }
-        let mut shot = bgrx_to_pixmap(file.bytes(), w, h, stride as usize)?;
+        let mut shot = if bgr_order {
+            rgbx_to_pixmap(file.bytes(), w, h, stride as usize)?
+        } else {
+            bgrx_to_pixmap(file.bytes(), w, h, stride as usize)?
+        };
         if self.st.copy.y_invert {
             shot = flip(&shot);
         }
@@ -583,7 +594,13 @@ impl Dispatch<ZwlrScreencopyFrameV1, ()> for St {
     fn event(st: &mut Self, _: &ZwlrScreencopyFrameV1, event: zwlr_screencopy_frame_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
         use zwlr_screencopy_frame_v1::Event as E;
         match event {
-            E::Buffer { format, width, height, stride } => st.copy.shm = Some((format, width, height, stride)),
+            E::Buffer { format, width, height, stride } => {
+                // v3 may offer several formats; take XRGB/ARGB if it is among them.
+                let preferred = matches!(format, WEnum::Value(wl_shm::Format::Xrgb8888 | wl_shm::Format::Argb8888));
+                if st.copy.shm.is_none() || preferred {
+                    st.copy.shm = Some((format, width, height, stride));
+                }
+            }
             E::BufferDone => st.copy.buffer_done = true,
             E::Flags { flags } => {
                 st.copy.y_invert = matches!(flags, WEnum::Value(f) if f.contains(zwlr_screencopy_frame_v1::Flags::YInvert))
