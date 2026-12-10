@@ -22,6 +22,10 @@ pub enum Input {
         x: f64,
         y: f64,
     },
+    /// Mouse wheel over the overlay, in pixels (down is positive).
+    Scroll {
+        dy: f64,
+    },
     /// The backend's own global hotkey (X11 only).
     Hotkey,
 }

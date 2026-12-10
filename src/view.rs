@@ -23,8 +23,20 @@ use crate::machine::Permit;
 use crate::library::{library, ANCHORS};
 use crate::machine::Shot;
 
-/// Width of the reply panel, in screen pixels.
+/// Compact width of the panel (prompt, short answers, permits), in screen pixels.
 pub const CARD_W: f64 = 440.0;
+/// The widest a rich answer gets; never more than [`WIDE_SHARE`] of the screen.
+const WIDE_MAX: f64 = 960.0;
+const WIDE_SHARE: f64 = 0.55;
+/// A card taller than this many times its width would rather be wider.
+const TALL: f64 = 1.3;
+/// Width steps tried when a card is too tall.
+const WIDEN_STEP: f64 = 120.0;
+/// Most of the screen height a card takes; the rest of it scrolls.
+const HEIGHT_SHARE: f64 = 0.8;
+/// Characters per line and lines shown of a command on the permission card.
+const CODE_COLS: usize = 46;
+const CODE_LINES: usize = 6;
 /// Space between the panel and the screen edge or the anchors it sits next to.
 const GAP: f64 = 24.0;
 /// Seconds between one anchor appearing and the next.
@@ -44,11 +56,117 @@ pub enum Card {
     /// Asking before a PC action runs: what will happen, in plain words.
     /// `detail` is the exact command or file (a label and a code block).
     Permit { action: String, detail: Option<(String, String)> },
-    Error(String),
+    /// Something failed. `retry` is the question to ask again, if any.
+    Error { message: String, retry: Option<String> },
+}
+
+impl Card {
+    pub fn error(message: impl Into<String>) -> Card {
+        Card::Error { message: message.into(), retry: None }
+    }
 }
 
 /// Example questions on an empty prompt.
-pub const EXAMPLES: &[&str] = &["What's the weather?", "What am I looking at?", "Make me a bouncing-ball animation"];
+pub const EXAMPLES: &[&str] = &["What's the weather in Cairo?", "Make me a bouncing-ball animation", "Plan a weekend in Alexandria"];
+
+/// What the prompt's empty input suggests.
+pub const PLACEHOLDER: &str = "Weather in Cairo, make an animation, explain this error…";
+
+/// A failure in words for the person using the overlay: a title and one
+/// sentence. Technical details (parse issues, source text, JSON) stay in the
+/// log, never on the card.
+pub fn friendly(message: &str) -> (&'static str, String) {
+    let drawing = ["OpenUI Lang", "mid-statement", "holds no UI", "not drawable", "Mutation(", "Query(", " = "];
+    if drawing.iter().any(|d| message.contains(d)) {
+        return ("Couldn't draw that answer", "The answer came back in a shape the overlay can't show. Trying again usually works.".into());
+    }
+    let line = message.lines().next().unwrap_or_default().trim();
+    let codey = line.is_empty() || line.chars().any(|c| matches!(c, '{' | '}' | '[' | ']' | '`' | '<' | '>' | '\\'));
+    if codey {
+        return ("Something went wrong", "The request failed. The details are in the overlay's log.".into());
+    }
+    let mut text: String = line.chars().take(160).collect();
+    if text.len() < line.len() {
+        text.push('…');
+    }
+    if let Some(first) = text.get(..1) {
+        text = first.to_uppercase() + &text[1..];
+    }
+    ("Something went wrong", text)
+}
+
+/// `code` hard-wrapped to `cols` characters (long URLs have no spaces to
+/// break at) and cut to `lines` lines with an ellipsis, so it can never
+/// overflow the card.
+pub fn code_block(code: &str, cols: usize, lines: usize) -> String {
+    let mut out: Vec<String> = Vec::new();
+    for line in code.lines() {
+        let chars: Vec<char> = line.chars().collect();
+        if chars.is_empty() {
+            out.push(String::new());
+        }
+        let mut rest = &chars[..];
+        while !rest.is_empty() {
+            let mut cut = rest.len().min(cols);
+            if cut < rest.len() {
+                // Prefer a space or a separator near the end of the line.
+                if let Some(b) = rest[..cut].iter().rposition(|c| matches!(c, ' ' | '/' | '&' | '?' | '|' | ';')).filter(|&b| b > cols / 2) {
+                    cut = b + 1;
+                }
+            }
+            out.push(rest[..cut].iter().collect::<String>().trim_end().to_owned());
+            rest = &rest[cut..];
+        }
+    }
+    if out.len() > lines {
+        out.truncate(lines);
+        let last = out.last_mut().expect("lines > 0");
+        let keep: String = last.chars().take(cols.saturating_sub(2)).collect();
+        *last = format!("{keep} …");
+    }
+    out.join("\n")
+}
+
+/// The width a rich reply needs at least, from what it holds: rows, tables
+/// and charts read badly when squeezed.
+fn rich_width(v: &Value) -> f64 {
+    match v {
+        Value::Arr(items) => items.iter().map(rich_width).fold(0.0, f64::max),
+        Value::Element(e) => {
+            let count = |k: &str| match e.prop(k) {
+                Some(Value::Arr(a)) => a.len(),
+                _ => 0,
+            };
+            let own = match e.type_name.as_str() {
+                "Stack" if e.prop("direction") == Some(&Value::Str("row".into())) => 190.0 * count("children") as f64,
+                "Table" => 150.0 * count("columns") as f64 + 48.0,
+                "BarChart" | "LineChart" | "PieChart" => 620.0,
+                "Buttons" if count("buttons") > 3 => 600.0,
+                _ => 0.0,
+            };
+            e.props.iter().map(|(_, p)| rich_width(p)).fold(own, f64::max)
+        }
+        _ => 0.0,
+    }
+}
+
+/// The card width for content whose height at a width is `height_at`:
+/// from `min`, wider in steps while the card is taller than [`TALL`] times
+/// its width and widening still makes it shorter, up to `max`.
+pub fn choose_width(mut height_at: impl FnMut(f64) -> f64, min: f64, max: f64) -> f64 {
+    let max = max.max(min);
+    let mut w = min;
+    let mut h = height_at(w);
+    while h > TALL * w && w < max {
+        let next = (w + WIDEN_STEP).min(max);
+        let nh = height_at(next);
+        if nh > h * 0.95 {
+            break;
+        }
+        (w, h) = (next, nh);
+    }
+    w.round()
+}
 
 /// A string literal in OpenUI Lang (JSON's string syntax).
 fn lit(s: &str) -> String {
@@ -75,14 +193,13 @@ impl Card {
             Card::Prompt { input, question, selection } => {
                 let sub = question.as_deref().map_or("null".into(), |q| lit(&format!("Follow-up to: {q}")));
                 let value = if input.is_empty() { String::new() } else { format!("{input}▏") };
-                let mut items = vec![format!(
-                    "CardHeader(\"Ask about your screen\", {sub})"
-                )];
+                let mut items = vec![format!("CardHeader(\"Ask anything\", {sub})")];
                 if *selection {
                     items.push(hint("Using your selected text"));
                 }
                 items.push(format!(
-                    "Input(\"question\", \"Where do I change the display scale?\", \"text\", null, {})",
+                    "Input(\"question\", {}, \"text\", null, {})",
+                    lit(PLACEHOLDER),
                     lit(&value)
                 ));
                 let mut buttons: Vec<String> = Vec::new();
@@ -105,14 +222,19 @@ impl Card {
             Card::Thinking { question, progress } => Some(format!(
                 "root = Card([CardHeader({}), {}])",
                 lit(question),
-                hint(progress.as_deref().unwrap_or("Looking at your screen…"))
+                hint(progress.as_deref().unwrap_or("Thinking…"))
             )),
             Card::Permit { action, detail } => Some(format!(
-                "root = Card([CardHeader({}, \"weaver-overlay wants to control your PC\"), {}, Buttons([{}, {}, {}]), {}]){}{}{}",
-                lit(if detail.is_some() { "Allow this command?" } else { "Allow this action?" }),
+                "root = Card([CardHeader({}, {}), {}Buttons([{}, {}, {}]), {}]){}{}{}",
+                lit(action),
+                lit(if detail.is_some() { "Allow this?" } else { "Allow this action on your PC?" }),
                 match detail {
-                    Some((label, code)) => format!("Callout(\"neutral\", {}, {})", lit(label), lit(code)),
-                    None => format!("TextContent({})", lit(action)),
+                    Some((label, code)) => format!(
+                        "Card([TextContent({}, \"small\")], \"sunk\"), {}, ",
+                        lit(&code_block(code, CODE_COLS, CODE_LINES)),
+                        hint(label)
+                    ),
+                    None => String::new(),
                 },
                 control("once", "Allow once", "primary"),
                 control("task", "Allow for this task", "secondary"),
@@ -122,11 +244,15 @@ impl Card {
                 control_stmt("task", actions::ALLOW_TASK),
                 control_stmt("deny", actions::DENY),
             )),
-            Card::Error(message) => Some(format!(
-                "root = Card([CardHeader(\"weaver-overlay\"), Callout(\"error\", \"Something went wrong\", {}), {}])",
-                lit(message),
-                hint("Esc to close")
-            )),
+            Card::Error { message, retry } => {
+                let (title, body) = friendly(message);
+                let retry = retry.as_deref().filter(|q| !q.trim().is_empty());
+                let button = retry.map_or(String::new(), |q| {
+                    format!("Buttons([Button(\"Retry\", Action([@ToAssistant({})]), \"primary\")]), ", lit(q))
+                });
+                let keys = if retry.is_some() { "Esc to close" } else { "Type to ask again · Esc to close" };
+                Some(format!("root = Card([Callout(\"error\", {}, {}), {button}{}])", lit(title), lit(&body), hint(keys)))
+            }
         }
     }
 }
@@ -160,6 +286,10 @@ pub struct View {
     /// What the panel's buttons asked to run.
     calls: Recorder,
     card_h: Animated<f64>,
+    /// Adapts to the content: compact for short cards, wider for rich ones.
+    card_w: Animated<f64>,
+    /// How far a card taller than the screen allows is scrolled.
+    scroll: f64,
     card_at: (f64, f64),
     card_alpha: Animated<f64>,
     /// Dark (0) to light (1) tokens, cross-faded when the scheme changes.
@@ -184,6 +314,8 @@ impl View {
             panel: None,
             calls: Recorder::default(),
             card_h: Animated::resting(0.0, motion::ui()),
+            card_w: Animated::resting(CARD_W, motion::ui()),
+            scroll: 0.0,
             card_at: (0.0, 0.0),
             card_alpha: Animated::resting(0.0, motion::ui()),
             light: Animated::resting(0.0, motion::ui()),
@@ -290,22 +422,85 @@ impl View {
                 let animate = *card == Card::Reply;
                 let mut panel = Surface::new(library(), result, CARD_W, Box::new(self.calls.clone()), animate)?;
                 panel.hosting(ANCHORS);
+                panel.quiet();
                 panel.set_light(self.light.value());
                 self.panel = Some(panel);
+                self.scroll = 0.0;
             }
         }
+        let growing = self.card == Card::Reply && *card == Card::Reply;
+        self.fit_width(*card == Card::Reply, growing);
         self.retarget_height();
         Ok(())
     }
 
+    /// The widest a card may get on this screen.
+    fn widest(&self) -> f64 {
+        (f64::from(self.width) * WIDE_SHARE).min(WIDE_MAX).max(CARD_W).min(f64::from(self.width) - 2.0 * GAP)
+    }
+
+    /// Pick the panel's width for what it shows now. The overlay's own cards
+    /// stay compact; replies widen when rich or tall. A reply that is still
+    /// streaming never narrows, so it does not jitter.
+    fn fit_width(&mut self, reply: bool, growing: bool) {
+        let widest = self.widest();
+        let Some(panel) = &mut self.panel else { return };
+        let target = if !reply {
+            CARD_W.min(widest)
+        } else {
+            let floor = if growing { self.card_w.target() } else { CARD_W };
+            let rich = panel.runtime().tree().map_or(0.0, |root| rich_width(&Value::Element(Box::new(root))));
+            let min = rich.max(floor).clamp(CARD_W.min(widest), widest);
+            panel.resize(min);
+            let h = panel.height();
+            // Most updates of a streaming reply change nothing here.
+            if h <= TALL * min || min >= widest {
+                min.round()
+            } else {
+                choose_width(|w| {
+                    panel.resize(w);
+                    panel.height()
+                }, min, widest)
+            }
+        };
+        if self.card_alpha.target() == 0.0 {
+            // A card appearing starts at its width; a visible one eases there.
+            self.card_w = Animated::resting(target, motion::ui());
+        }
+        self.card_w.set_target(target);
+        panel.resize(self.card_w.value().round());
+    }
+
+    fn max_height(&self) -> f64 {
+        (f64::from(self.height) * HEIGHT_SHARE).min(f64::from(self.height) - 2.0 * GAP)
+    }
+
     fn retarget_height(&mut self) {
+        let cap = self.max_height();
         let Some(panel) = &self.panel else { return };
-        let h = panel.height().min(f64::from(self.height) - 2.0 * GAP);
+        let h = panel.height().min(cap);
         if self.card_alpha.target() == 0.0 {
             self.card_h = Animated::resting(h, motion::ui());
         }
         self.card_h.set_target(h);
         self.card_alpha.set_target(1.0);
+        self.scroll = self.scroll.clamp(0.0, (panel.height() - h).max(0.0));
+    }
+
+    /// Scroll a card taller than the screen allows by `dy` pixels (wheel
+    /// down is positive). True when it moved.
+    pub fn scroll_by(&mut self, dy: f64) -> bool {
+        let Some(panel) = &self.panel else { return false };
+        let room = (panel.height() - self.card_h.target()).max(0.0);
+        let next = (self.scroll + dy).clamp(0.0, room);
+        let moved = next != self.scroll;
+        self.scroll = next;
+        moved
+    }
+
+    /// The panel's current width in screen pixels (its target while it animates).
+    pub fn card_width(&self) -> f64 {
+        self.card_w.target()
     }
 
     /// Fade everything out (Escape).
@@ -320,7 +515,7 @@ impl View {
 
     /// Jump every animation to its end (headless stills, reduced motion).
     pub fn settle(&mut self) {
-        for a in [&mut self.card_h, &mut self.card_alpha, &mut self.light, &mut self.opacity] {
+        for a in [&mut self.card_h, &mut self.card_w, &mut self.card_alpha, &mut self.light, &mut self.opacity] {
             *a = Animated::resting(a.target(), a.config());
         }
         for d in &mut self.anchors {
@@ -328,16 +523,31 @@ impl View {
             d.delay = 0.0;
         }
         if let Some(p) = &mut self.panel {
+            p.resize(self.card_w.target());
             p.set_light(self.light.value());
             p.settle();
         }
+        self.retarget_height();
+        self.card_h = Animated::resting(self.card_h.target(), motion::ui());
+        self.card_at = self.place_card();
     }
 
     /// Step all animations by `dt` seconds. True while anything moves.
     pub fn advance(&mut self, dt: f64) -> bool {
         self.clock += dt;
-        let mut moving = self.panel.as_mut().is_some_and(|p| p.advance(dt));
-        if moving {
+        let mut moving = false;
+        if self.card_w.advance(dt) {
+            moving = true;
+            // The panel lays out at the width the card has this frame.
+            let w = self.card_w.value().round();
+            if let Some(p) = &mut self.panel {
+                p.resize(w);
+            }
+            self.retarget_height();
+            self.card_at = self.place_card();
+        }
+        if self.panel.as_mut().is_some_and(|p| p.advance(dt)) {
+            moving = true;
             self.retarget_height();
         }
         moving |= self.card_h.advance(dt);
@@ -361,22 +571,26 @@ impl View {
 
     /// Where the panel goes: beside the anchors when they leave room, else at
     /// the right edge, vertically next to them.
+    /// The side is picked for the width the card is heading to; the position
+    /// follows the width it has now, so a centred card stays centred.
     fn place_card(&self) -> (f64, f64) {
         let (sw, sh) = (f64::from(self.width), f64::from(self.height));
         let h = self.card_h.target();
+        let (goal, w) = (self.card_w.target(), self.card_w.value());
         let bounds = self.anchors.iter().map(|d| d.anchor.bounds()).reduce(|a, b| a.union(&b));
         let Some(b) = bounds else {
             // Nothing to point at: centred, a third of the way down, like a
-            // launcher.
-            return ((sw - CARD_W) / 2.0, (sh / 3.0 - h / 2.0).max(GAP));
+            // launcher (lower when tall, never off the bottom).
+            let y = (sh / 3.0 - h / 2.0).max(GAP).min((sh - h - GAP).max(GAP));
+            return (((sw - w) / 2.0).round(), y);
         };
         let y = (b.y).clamp(GAP, (sh - h - GAP).max(GAP));
-        if b.right() + GAP + CARD_W + GAP <= sw {
+        if b.right() + GAP + goal + GAP <= sw {
             (b.right() + GAP, y)
-        } else if b.x - GAP - CARD_W >= GAP {
-            (b.x - GAP - CARD_W, y)
+        } else if b.x - GAP - goal >= GAP {
+            (b.x - GAP - w, y)
         } else {
-            (sw - CARD_W - GAP, y)
+            ((sw - w - GAP).max(GAP), y)
         }
     }
 
@@ -385,7 +599,7 @@ impl View {
         (self.card_alpha.target() > 0.0 && self.panel.is_some()).then(|| Rect {
             x: self.card_at.0,
             y: self.card_at.1,
-            w: CARD_W,
+            w: self.card_w.value().round(),
             h: self.card_h.value().max(1.0),
         })
     }
@@ -417,7 +631,7 @@ impl View {
             return Ok(Press::Outside);
         };
         self.calls.0.borrow_mut().clear();
-        let events = panel.press(x - card.x, y - card.y);
+        let events = panel.press(x - card.x, y - card.y + self.scroll);
         self.retarget_height();
         let call = self.calls.0.borrow_mut().drain(..).next();
         if let Some((tool, args)) = call {
@@ -486,11 +700,13 @@ impl View {
             let full = panel.raster()?;
             // Rises 8px into place as it fades in, on whole pixels so text stays sharp.
             let (x, y) = (rect.x.trunc() as f32, (rect.y + f64::from((1.0 - alpha) * 8.0)).trunc() as f32);
-            // The panel grows with a spring; show only what has opened so far.
+            // The panel grows with a spring; show only what has opened so far
+            // (and, on a card taller than the screen allows, the scrolled part).
             let shown = (rect.h.ceil() as f32).clamp(1.0, full.height() as f32);
+            let scroll = self.scroll.round() as f32;
             let area = tiny_skia::Rect::from_xywh(x, y, full.width() as f32, shown).ok_or("the panel has no area")?;
             let paint = Paint {
-                shader: Pattern::new(full.as_ref(), SpreadMode::Pad, FilterQuality::Nearest, alpha * opacity, Transform::from_translate(x, y)),
+                shader: Pattern::new(full.as_ref(), SpreadMode::Pad, FilterQuality::Nearest, alpha * opacity, Transform::from_translate(x, y - scroll)),
                 ..Paint::default()
             };
             target.fill_rect(area, &paint, Transform::identity(), None);
@@ -681,7 +897,7 @@ mod tests {
                 label: None,
             },
         };
-        v.set(Card::Error("x".into()), vec![hl]).unwrap();
+        v.set(Card::error("x"), vec![hl]).unwrap();
         v.settle();
         let card = v.card_rect().unwrap();
         assert!(
@@ -735,7 +951,7 @@ mod tests {
     #[test]
     fn fade_out_ends_transparent() {
         let mut v = View::new(640, 480);
-        v.set(Card::Error("boom".into()), vec![]).unwrap();
+        v.set(Card::error("boom"), vec![]).unwrap();
         v.settle();
         let (_, shown) = v.frame().unwrap();
         let shown = shown.expect("the card is damage");
@@ -806,7 +1022,7 @@ mod tests {
     fn card_is_translucent_and_follows_the_screen_behind_it() {
         let mut v = View::new(800, 600);
         v.backdrop(screen(800, 600, [250, 250, 250]));
-        v.set(Card::Error("x".into()), vec![]).unwrap();
+        v.set(Card::error("x"), vec![]).unwrap();
         v.settle();
         let light = surface_px(&mut v);
         assert!(light.alpha() < 255 && light.alpha() >= 220, "{light:?}");
@@ -814,7 +1030,7 @@ mod tests {
 
         let mut v = View::new(800, 600);
         v.backdrop(screen(800, 600, [20, 24, 30]));
-        v.set(Card::Error("x".into()), vec![]).unwrap();
+        v.set(Card::error("x"), vec![]).unwrap();
         v.settle();
         let dark = surface_px(&mut v);
         assert!(dark.alpha() < 255 && dark.alpha() >= 220, "{dark:?}");
@@ -831,7 +1047,7 @@ mod tests {
         assert_eq!(tok::Scheme::behind(luminance(&px, None)), tok::Scheme::Dark);
         let mut v = View::new(800, 600);
         v.backdrop(std::sync::Arc::new(px));
-        v.set(Card::Error("x".into()), vec![]).unwrap();
+        v.set(Card::error("x"), vec![]).unwrap();
         v.settle();
         assert_eq!(v.light.value(), 1.0);
     }
@@ -840,7 +1056,7 @@ mod tests {
     fn a_scheme_change_between_turns_cross_fades_without_overshoot() {
         let mut v = View::new(800, 600);
         v.backdrop(screen(800, 600, [10, 10, 10]));
-        v.set(Card::Error("x".into()), vec![]).unwrap();
+        v.set(Card::error("x"), vec![]).unwrap();
         v.settle();
         assert_eq!(v.light.value(), 0.0, "first card: no fade");
         // Next turn's capture is bright.

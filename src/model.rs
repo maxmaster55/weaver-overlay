@@ -72,11 +72,14 @@ Components:\n{signatures}\n\n\
 Highlight, Arrow and Step are screen anchors: coordinates are pixels in the screenshot, origin top-left. \
 They are drawn on the screen itself, not in the card. Put them first in root's children so they appear \
 before the text. Everything else becomes the card: a CardHeader, then whatever fits the answer \
-(Stack rows, Tags, Tables, charts, Steps, a Callout) and a few Buttons. Keep it compact.\n\n\
+(Stack rows, Tags, Tables, charts, Steps, a Callout) and a few Buttons. Keep it compact.\n\
+The card grows wider for rich answers (up to about 960 px), so lay dashboards out HORIZONTALLY: put related \
+parts side by side with `Stack([...], \"row\")` (columns of small `Card([...], \"sunk\")` tiles, e.g. now | details | \
+forecast), instead of one tall column. Never put source code, JSON or OpenUI Lang in visible text.\n\n\
 Buttons continue the conversation: `Button(\"I did it, what next?\", @ToAssistant(\"I did it, what next?\"))`.\n\n\
 Tools, each a statement `name = Mutation(\"tool\", {{args}})`:\n\
-- run_command {{cmd: string, cwd?: string}}: runs `sh -c cmd` (default cwd ~, 120 s limit); you get `Ran: cmd`, the exit code and output\n\
-- write_file {{path: string, content: string}}: creates parent folders; ~ and /tmp only\n\
+- run_command {{cmd: string, why: string, cwd?: string}}: `why` is a short plain-language reason the user reads first (\"Fetch the weather for Cairo\"); runs `sh -c cmd` (default cwd ~, 120 s limit); you get `Ran: cmd`, the exit code and output\n\
+- write_file {{path: string, content: string, why: string}}: creates parent folders; ~ and /tmp only\n\
 - look_at_screen {{}}: capture the screen and see it next turn (no permission needed)\n\
 - paste_text {{text: string, terminal?: boolean}}: types text into the focused window (clipboard + Ctrl+V; terminal: true uses Ctrl+Shift+V)\n\
 - press_keys {{keys: string}}: a key chord like \"ctrl+s\", \"enter\", \"alt+tab\", \"ctrl+shift+t\"\n\
@@ -89,7 +92,7 @@ Two ways to use them:\n\
 1. A button the user may press: `p = Mutation(\"open_url\", {{url: \"https://example.com\"}})` and \
 `Button(\"Open it\", Action([@Run(p)]))`.\n\
 2. To do a step yourself, name ONE tool call `next`, with literal arguments: \
-`next = Mutation(\"run_command\", {{cmd: \"curl -s 'wttr.in/?format=j1'\"}})`. It runs as soon as your reply ends \
+`next = Mutation(\"run_command\", {{cmd: \"curl -s 'wttr.in/?format=j1'\", why: \"Fetch the weather\"}})`. It runs as soon as your reply ends \
 (after permission); its result comes back as the next user turn and you plan the following step. While a step runs, \
 keep the card short (a CardHeader saying what you are doing). Reply without `next` when done, with the final card.\n\
 Desktop actions (click, keys, paste, scroll) only when the user asked you to operate their windows.\n\n\

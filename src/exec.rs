@@ -34,8 +34,8 @@ pub fn truncate(s: &str, max: usize) -> String {
 /// Run a `Run` or `WriteFile` action; returns the report for the model.
 pub fn run(action: &PcAction, cancel: &AtomicBool) -> String {
     match action {
-        PcAction::Run { cmd, cwd } => run_command(cmd, cwd.as_deref(), cancel, TIMEOUT),
-        PcAction::WriteFile { path, content } => match write_file(path, content) {
+        PcAction::Run { cmd, cwd, .. } => run_command(cmd, cwd.as_deref(), cancel, TIMEOUT),
+        PcAction::WriteFile { path, content, .. } => match write_file(path, content) {
             Ok(p) => format!("Wrote {p} ({} bytes)", content.len()),
             Err(e) => format!("Writing {path} failed: {e}"),
         },
@@ -164,10 +164,10 @@ mod tests {
     fn files_are_written_under_tmp_with_parents() {
         let dir = format!("/tmp/weaver-exec-test-{}", std::process::id());
         let path = format!("{dir}/a/b.txt");
-        let r = run(&PcAction::WriteFile { path: path.clone(), content: "hey".into() }, &AtomicBool::new(false));
+        let r = run(&PcAction::WriteFile { path: path.clone(), content: "hey".into(), why: None }, &AtomicBool::new(false));
         assert_eq!(r, format!("Wrote {path} (3 bytes)"));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "hey");
         std::fs::remove_dir_all(dir).unwrap();
-        assert!(run(&PcAction::WriteFile { path: "/etc/x".into(), content: String::new() }, &AtomicBool::new(false)).contains("failed"));
+        assert!(run(&PcAction::WriteFile { path: "/etc/x".into(), content: String::new(), why: None }, &AtomicBool::new(false)).contains("failed"));
     }
 }

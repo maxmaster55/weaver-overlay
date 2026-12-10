@@ -307,6 +307,12 @@ impl Daemon {
                 now: Instant::now(),
             }),
             Input::Key(k) => self.event(Event::Key(k)),
+            Input::Scroll { dy } => {
+                if self.view.scroll_by(dy) {
+                    self.dirty = true;
+                }
+                Ok(())
+            }
             Input::Press { x, y } => match self.view.press_at(x, y) {
                 Ok(Press::ToAssistant(message)) => self.event(Event::Pressed { message }),
                 Ok(Press::Act(action)) => self.event(Event::Requested(action)),
@@ -594,6 +600,8 @@ impl Daemon {
                         t.doing
                     )
                 });
+                // Only say so when a screenshot really went along.
+                let progress = progress.or_else(|| self.state.looking().then(|| "Looking at your screen…".to_owned()));
                 self.view.set(
                     Card::Thinking {
                         question: q,
@@ -631,7 +639,12 @@ impl Daemon {
                 Err(message.clone())
             }
         };
-        shown.or_else(|e| self.view.set(Card::Error(e), vec![]))
+        shown.or_else(|e| {
+            // The card says it in plain words; the details go to the log.
+            eprintln!("weaver-overlay: {e}");
+            let retry = self.state.question().map(str::to_owned);
+            self.view.set(Card::Error { message: e, retry }, vec![])
+        })
     }
 
     fn tick(&mut self, dt: f64) -> Result<(), String> {

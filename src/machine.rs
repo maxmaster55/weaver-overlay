@@ -256,6 +256,14 @@ impl State {
         })
     }
 
+    /// The question went with a screenshot (the model is looking at the screen).
+    pub fn looking(&self) -> bool {
+        self.turns().iter().rev().find_map(|t| match t {
+            Turn::User { shot, .. } => Some(shot.is_some()),
+            Turn::Assistant { .. } => None,
+        }) == Some(true)
+    }
+
     /// The running task, for the progress line.
     pub fn task(&self) -> Option<&Task> {
         match self {
@@ -453,6 +461,11 @@ pub fn reduce(state: State, event: Event) -> (State, Vec<Effect>) {
         (S::Asking { turns, .. } | S::Streaming { turns, .. }, Event::Key(Key::Escape)) => dismiss(turns, true),
 
         (S::Showing { turns }, Event::Pressed { message }) => send(turns, None, message, None),
+        // Retry on the error card: the failed question replaces itself.
+        (S::Error { mut turns, .. }, Event::Pressed { message }) => {
+            drop_unanswered(&mut turns);
+            send(turns, None, message, None)
+        }
         (S::Showing { turns }, Event::Requested(action)) => propose(turns, action, Task::new()),
         (S::Showing { turns }, Event::Key(Key::Char(c))) => (
             S::Interacting { turns, shot: None, input: c.to_string(), selection: None },
@@ -846,7 +859,7 @@ mod tests {
     }
 
     fn run_cmd() -> PcAction {
-        PcAction::Run { cmd: "ls".into(), cwd: None }
+        PcAction::Run { cmd: "ls".into(), cwd: None, why: None }
     }
 
     /// A reply that plans `run_command`, waiting on the permission card.

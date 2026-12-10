@@ -827,6 +827,11 @@ impl Dispatch<WlPointer, ()> for St {
                 x: st.pointer.0,
                 y: st.pointer.1,
             }),
+            wl_pointer::Event::Axis {
+                axis: WEnum::Value(wl_pointer::Axis::VerticalScroll),
+                value,
+                ..
+            } => st.input.push(Input::Scroll { dy: value * 4.0 }),
             _ => {}
         }
     }

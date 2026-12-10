@@ -39,9 +39,10 @@ pub enum PcAction {
     Scroll { x: i32, y: i32, dy: i32 },
     OpenUrl(String),
     /// `sh -c cmd` in `cwd` (default `$HOME`); not a desktop action.
-    Run { cmd: String, cwd: Option<String> },
+    /// `why` is the model's one-line, plain-language reason ("Fetch the weather").
+    Run { cmd: String, cwd: Option<String>, why: Option<String> },
     /// Write `content` to `path` (already expanded and checked by [`checked_path`]).
-    WriteFile { path: String, content: String },
+    WriteFile { path: String, content: String, why: Option<String> },
     /// Capture the screen and send it with the next turn. Read-only: needs no permission.
     LookAtScreen,
 }
@@ -125,6 +126,7 @@ impl PcAction {
             "run_command" => Ok(PcAction::Run {
                 cmd: text(tool, args, "cmd")?,
                 cwd: field(args, "cwd").map(|_| text(tool, args, "cwd")).transpose()?,
+                why: why(args),
             }),
             "write_file" => Ok(PcAction::WriteFile {
                 path: checked_path(&text(tool, args, "path")?, &home())?,
@@ -132,6 +134,7 @@ impl PcAction {
                     Some(Value::Str(s)) => s.clone(),
                     other => return Err(format!("write_file: `content` must be a string, got {other:?}")),
                 },
+                why: why(args),
             }),
             "look_at_screen" => Ok(PcAction::LookAtScreen),
             other => Err(format!("unknown PC action `{other}` (the tools are {})", TOOLS.join(", "))),
@@ -161,8 +164,9 @@ impl PcAction {
                 format!("Scroll {dir} {} at ({x}, {y})", dy.abs())
             }
             PcAction::OpenUrl(url) => format!("Open {url} in your browser"),
-            PcAction::Run { cmd, .. } => format!("Running: {}", first_line(cmd, 80)),
-            PcAction::WriteFile { path, .. } => format!("Writing {path}"),
+            PcAction::Run { why: Some(why), .. } | PcAction::WriteFile { why: Some(why), .. } => why.clone(),
+            PcAction::Run { cmd, .. } => explain_command(cmd),
+            PcAction::WriteFile { path, .. } => format!("Save {}", file_name(path)),
             PcAction::LookAtScreen => "Looking at your screen…".into(),
         }
     }
@@ -175,17 +179,12 @@ impl PcAction {
     /// The exact command or file for the permission card's code block.
     pub fn detail(&self) -> Option<(String, String)> {
         match self {
-            PcAction::Run { cmd, cwd } => Some((
-                format!("Run a command in {}", cwd.as_deref().unwrap_or("~")),
+            PcAction::Run { cmd, cwd, .. } => Some((
+                format!("Runs in {}", cwd.as_deref().unwrap_or("your home folder")),
                 format!("$ {cmd}"),
             )),
-            PcAction::WriteFile { path, content } => {
-                let lines: Vec<&str> = content.lines().collect();
-                let mut head: String = lines.iter().take(8).copied().collect::<Vec<_>>().join("\n");
-                if lines.len() > 8 {
-                    head.push_str(&format!("\n… ({} more lines)", lines.len() - 8));
-                }
-                Some((format!("Write {path} ({} bytes)", content.len()), head))
+            PcAction::WriteFile { path, content, .. } => {
+                Some((format!("{path} · {} lines, {} bytes", content.lines().count(), content.len()), content.clone()))
             }
             _ => None,
         }
@@ -197,6 +196,52 @@ impl PcAction {
             PcAction::Click { x, y, .. } | PcAction::Scroll { x, y, .. } => Some((*x, *y)),
             _ => None,
         }
+    }
+}
+
+/// The model's optional `why` (or `label`): a short reason in plain words.
+fn why(args: &Value) -> Option<String> {
+    ["why", "label"].iter().find_map(|k| match field(args, k) {
+        Some(Value::Str(s)) if !s.trim().is_empty() => Some(first_line(s.trim(), 90)),
+        _ => None,
+    })
+}
+
+fn file_name(path: &str) -> &str {
+    path.rsplit('/').next().filter(|n| !n.is_empty()).unwrap_or(path)
+}
+
+/// A plain-language guess at what a shell command does, for when the model
+/// gave no `why`. Never the command itself: that goes in the code block.
+pub fn explain_command(cmd: &str) -> String {
+    let words: Vec<&str> = cmd.split_whitespace().collect();
+    let prog = words
+        .iter()
+        .map(|w| w.trim_matches(|c| c == '(' || c == '\''))
+        .find(|w| !w.contains('=') && !["sudo", "env", "exec", "time", "nohup"].contains(w))
+        .unwrap_or("");
+    let prog = prog.rsplit('/').next().unwrap_or(prog);
+    let host = words.iter().find_map(|w| {
+        let w = w.trim_matches(|c| c == '\'' || c == '"');
+        let rest = w.strip_prefix("https://").or_else(|| w.strip_prefix("http://")).unwrap_or(w);
+        let host = rest.split(['/', '?', ':']).next().unwrap_or("");
+        (host.contains('.') && host.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-') && w != prog && !host.ends_with('.'))
+            .then(|| host.to_owned())
+    });
+    match (prog, host) {
+        ("curl" | "wget" | "http" | "xh", Some(h)) if h.starts_with("wttr.in") => "Fetch the weather from wttr.in".into(),
+        ("curl" | "wget" | "http" | "xh", Some(h)) => format!("Fetch data from {h}"),
+        ("curl" | "wget", None) => "Download something from the internet".into(),
+        ("ls" | "find" | "tree" | "du", _) => "Look through your files".into(),
+        ("cat" | "head" | "tail" | "less" | "grep" | "rg", _) => "Read a file".into(),
+        ("mkdir" | "touch" | "cp" | "mv", _) => "Organise files".into(),
+        ("rm", _) => "Delete files".into(),
+        ("python" | "python3" | "node" | "bash" | "sh", _) => "Run a script".into(),
+        ("xdg-open" | "firefox" | "code", _) => "Open something".into(),
+        ("apt" | "dnf" | "pacman" | "pip" | "npm" | "cargo", _) => format!("Use {prog} (packages)"),
+        ("date" | "uptime" | "uname" | "free" | "df" | "lsblk" | "nproc" | "lscpu", _) => "Check your system".into(),
+        ("" , _) => "Run a command".into(),
+        (p, _) => format!("Run {}", p.chars().take(24).collect::<String>()),
     }
 }
 
@@ -306,9 +351,16 @@ mod tests {
         assert!(PcAction::from_tool("press_keys", &obj(&[("keys", Value::Str("ctrl+nope".into()))])).is_err());
         assert!(PcAction::from_tool("run_shell", &obj(&[])).is_err());
         let run = PcAction::from_tool("run_command", &obj(&[("cmd", Value::Str("ls -la".into()))])).unwrap();
-        assert_eq!(run, PcAction::Run { cmd: "ls -la".into(), cwd: None });
+        assert_eq!(run, PcAction::Run { cmd: "ls -la".into(), cwd: None, why: None });
         assert!(!run.is_gui() && click.is_gui());
-        assert_eq!(run.describe(), "Running: ls -la");
+        assert_eq!(run.describe(), "Look through your files");
+        let curl = "curl -s 'wttr.in/Cairo?format=j1'";
+        let weather = PcAction::from_tool("run_command", &obj(&[("cmd", Value::Str(curl.into()))])).unwrap();
+        assert_eq!(weather.describe(), "Fetch the weather from wttr.in");
+        let why = obj(&[("cmd", Value::Str(curl.into())), ("why", Value::Str("Get Cairo's forecast".into()))]);
+        assert_eq!(PcAction::from_tool("run_command", &why).unwrap().describe(), "Get Cairo's forecast");
+        assert_eq!(explain_command("curl -s https://api.example.com/v1?q=1"), "Fetch data from api.example.com");
+        assert!(!explain_command("python3 -c 'print(1)'").contains("print"));
         assert_eq!(PcAction::from_tool("look_at_screen", &obj(&[])).unwrap(), PcAction::LookAtScreen);
         assert!(PcAction::from_tool("open_url", &obj(&[("url", Value::Str("file:///etc/passwd".into()))])).is_err());
         assert!(PcAction::from_tool("click", &obj(&[("x", Value::Num(1.0))])).is_err());
@@ -321,7 +373,8 @@ mod tests {
         for bad in ["/etc/passwd", "~/../../etc/x", "rel.txt", "/home/uu/x", "~"] {
             assert!(checked_path(bad, "/home/u").is_err(), "{bad}");
         }
-        let w = PcAction::WriteFile { path: "/tmp/a".into(), content: "l1\nl2".into() };
+        let w = PcAction::WriteFile { path: "/tmp/a".into(), content: "l1\nl2".into(), why: None };
+        assert_eq!(w.describe(), "Save a");
         assert_eq!(w.detail().unwrap().1, "l1\nl2");
     }
 

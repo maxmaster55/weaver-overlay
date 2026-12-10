@@ -493,6 +493,9 @@ impl Backend for X11 {
                     x: b.event_x as f64,
                     y: b.event_y as f64,
                 }),
+                Event::ButtonPress(b) if b.detail == 4 || b.detail == 5 => {
+                    out.push(Input::Scroll { dy: if b.detail == 5 { 60.0 } else { -60.0 } })
+                }
                 Event::SelectionRequest(r) => self.answer_selection(r)?,
                 Event::Error(e) => return Err(format!("X11 error: {e:?}")),
                 _ => {}
