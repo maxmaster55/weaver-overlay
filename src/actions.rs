@@ -15,8 +15,9 @@ pub const TOOLS: &[&str] =
 pub const ALLOW_ONCE: &str = "allow_once";
 pub const ALLOW_TASK: &str = "allow_task";
 pub const DENY: &str = "deny";
+pub const ALLOW_ALWAYS: &str = "allow_always";
 pub const NEW_CHAT: &str = "new_chat";
-pub const INTERNAL: &[&str] = &[ALLOW_ONCE, ALLOW_TASK, DENY, NEW_CHAT];
+pub const INTERNAL: &[&str] = &[ALLOW_ONCE, ALLOW_TASK, ALLOW_ALWAYS, DENY, NEW_CHAT];
 
 /// The statement name a reply uses for the next step of a task.
 pub const NEXT: &str = "next";
@@ -138,6 +139,34 @@ impl PcAction {
             }),
             "look_at_screen" => Ok(PcAction::LookAtScreen),
             other => Err(format!("unknown PC action `{other}` (the tools are {})", TOOLS.join(", "))),
+        }
+    }
+
+    /// The tool name the model used, also the "Always allow" key.
+    pub fn tool(&self) -> &'static str {
+        match self {
+            PcAction::Paste { .. } => "paste_text",
+            PcAction::Keys(_) => "press_keys",
+            PcAction::Click { .. } => "click",
+            PcAction::Scroll { .. } => "scroll",
+            PcAction::OpenUrl(_) => "open_url",
+            PcAction::Run { .. } => "run_command",
+            PcAction::WriteFile { .. } => "write_file",
+            PcAction::LookAtScreen => "look_at_screen",
+        }
+    }
+
+    /// The "Always allow …" button label for this kind of action.
+    pub fn always_label(&self) -> &'static str {
+        match self {
+            PcAction::Paste { .. } => "Always allow pasting",
+            PcAction::Keys(_) => "Always allow key presses",
+            PcAction::Click { .. } => "Always allow clicks",
+            PcAction::Scroll { .. } => "Always allow scrolling",
+            PcAction::OpenUrl(_) => "Always allow opening links",
+            PcAction::Run { .. } => "Always allow commands",
+            PcAction::WriteFile { .. } => "Always allow file writes",
+            PcAction::LookAtScreen => "Always allow",
         }
     }
 

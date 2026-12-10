@@ -14,5 +14,6 @@ pub mod headless;
 pub mod library;
 pub mod machine;
 pub mod model;
+pub mod permissions;
 pub mod source;
 pub mod view;

@@ -32,7 +32,7 @@ fn own_card(kind: &str, text: &str, question: &str) -> Result<Card, String> {
         "prompt" => Card::Prompt { input: String::new(), question: None, selection: false },
         "permit" => {
             let action = crate::actions::PcAction::Run { cmd: text.to_owned(), cwd: None, why: None };
-            Card::Permit { action: action.describe(), detail: action.detail() }
+            Card::Permit { action: action.describe(), detail: action.detail(), always: action.always_label().into() }
         }
         "error" => Card::Error { message: text.to_owned(), retry: Some(question.to_owned()) },
         other => return Err(format!("--card {other}: expected prompt, permit or error")),

@@ -89,6 +89,9 @@ export WEAVER_OVERLAY_KEY_VAR=OPENAI_API_KEY
 
 ## Safety
 
+The permission card offers Allow once, Allow for this task, **Always allow** (that kind of action, e.g. commands; saved in `~/.config/weaver-overlay/always-allow`, forget with `weaver-overlay permissions --reset`), or Deny.
+
+
 - **One permission card per action.** Before the agent runs a command, writes a
   file, types, clicks or opens a URL, a card shows exactly what it will do.
   Your choices are *Allow once*, *Allow for this task* or *Deny*. Enter allows

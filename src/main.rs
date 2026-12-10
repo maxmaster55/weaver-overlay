@@ -45,6 +45,15 @@ enum Cmd {
         #[arg(long)]
         socket: Option<PathBuf>,
     },
+    /// List the PC actions allowed for good ("Always allow"), or forget them.
+    Permissions {
+        /// Forget every "Always allow".
+        #[arg(long)]
+        reset: bool,
+        /// Forget one, e.g. `run_command`.
+        #[arg(long)]
+        revoke: Option<String>,
+    },
     /// Close the overlay.
     Dismiss {
         #[arg(long)]
@@ -132,6 +141,10 @@ fn run(cli: Cli) -> Result<(), String> {
                 capture_cmd,
                 socket: daemon::socket_path(socket.as_deref())?,
                 replies,
+                permissions: match weaver_overlay::permissions::default_path() {
+                    Some(p) => weaver_overlay::permissions::Permissions::load(&p),
+                    None => weaver_overlay::permissions::Permissions::in_memory(),
+                },
             };
             let mut d = Daemon::start(opts)?;
             eprintln!("{}", d.describe());
@@ -141,6 +154,21 @@ fn run(cli: Cli) -> Result<(), String> {
             let q = question.join(" ");
             let req = Request::Ask(Some(q).filter(|q| !q.trim().is_empty()));
             daemon::send(&daemon::socket_path(socket.as_deref())?, &req)
+        }
+        Cmd::Permissions { reset, revoke } => {
+            let path = weaver_overlay::permissions::default_path().ok_or("HOME is not set")?;
+            let mut p = weaver_overlay::permissions::Permissions::load(&path);
+            if reset || revoke.is_some() {
+                p.revoke(revoke.as_deref())?;
+                println!("saved {} (restart the daemon to apply)", path.display());
+            }
+            let kinds: Vec<&str> = p.kinds().collect();
+            if kinds.is_empty() {
+                println!("Every PC action asks first.");
+            } else {
+                println!("Allowed without asking: {}", kinds.join(", "));
+            }
+            Ok(())
         }
         Cmd::Dismiss { socket } => {
             daemon::send(&daemon::socket_path(socket.as_deref())?, &Request::Dismiss)

@@ -29,6 +29,14 @@ pub enum Turn {
     Assistant { text: String },
 }
 
+/// Turns the overlay writes for the model, not the user.
+fn is_report(text: &str) -> bool {
+    text.starts_with("Ran: ")
+        || text.starts_with("Done: ")
+        || text.starts_with("Here is my screen now")
+        || text.starts_with('(')
+}
+
 impl Turn {
     fn said(text: impl Into<String>) -> Turn {
         Turn::User { text: text.into(), shot: None, selection: None }
@@ -110,6 +118,8 @@ impl Task {
 pub enum Permit {
     Once,
     WholeTask,
+    /// Allow this kind of action for good (the daemon saves it).
+    Always,
     Deny,
 }
 
@@ -253,6 +263,16 @@ impl State {
         self.turns().iter().rev().find_map(|t| match t {
             Turn::User { text, .. } => Some(text.as_str()),
             Turn::Assistant { .. } => None,
+        })
+    }
+
+    /// What the user really asked: the newest user turn the overlay did not
+    /// write itself (command reports, "Done: …", screen follow-ups). The
+    /// card shows this, never raw tool output.
+    pub fn asked(&self) -> Option<&str> {
+        self.turns().iter().rev().find_map(|t| match t {
+            Turn::User { text, .. } if !is_report(text) => Some(text.as_str()),
+            _ => None,
         })
     }
 
@@ -473,7 +493,7 @@ pub fn reduce(state: State, event: Event) -> (State, Vec<Effect>) {
         ),
         (S::Showing { turns } | S::Error { turns, .. }, Event::Key(Key::Escape)) => dismiss(turns, false),
 
-        (S::Permitting { turns, action, task }, Event::Permit(Permit::Once) | Event::Key(Key::Enter)) => {
+        (S::Permitting { turns, action, task }, Event::Permit(Permit::Once | Permit::Always) | Event::Key(Key::Enter)) => {
             act(turns, action, task)
         }
         (S::Permitting { turns, action, task }, Event::Permit(Permit::WholeTask)) => {
@@ -786,6 +806,7 @@ mod tests {
         assert!(matches!(fx[..], [Effect::HideOverlay, Effect::Capture { selection: false }]));
         let (s, _) = reduce(s, captured());
         assert!(s.question().unwrap().starts_with("Done: Click at (10, 20)."));
+        assert!(!s.asked().unwrap_or("").starts_with("Done: "), "the card never shows the report");
         assert!(matches!(s.turns().last(), Some(Turn::User { shot: Some(_), .. })), "after a GUI action the screen goes along");
         assert_eq!(s.task().unwrap().steps, 1);
         // The next planned step asks again: "once" covered one action.
@@ -918,6 +939,7 @@ mod tests {
         assert!(!fx.iter().any(|e| matches!(e, Effect::Capture { .. } | Effect::HideOverlay)));
         let Some(Effect::Ask { turns }) = fx.last() else { panic!("{fx:?}") };
         assert!(matches!(turns.last(), Some(Turn::User { text, shot: None, .. }) if text.starts_with("Ran: ls\nexit 0\nindex.html")));
+        assert!(!s.asked().unwrap_or("").starts_with("Ran: "), "the card shows the question, not the command output");
         // "Once" covered one command.
         let (s, _) = run(s, vec![Event::Token("y".into()), Event::Done { action: Some(run_cmd()) }]);
         assert!(matches!(s, State::Permitting { .. }));

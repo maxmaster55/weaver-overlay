@@ -55,7 +55,7 @@ pub enum Card {
     Reply,
     /// Asking before a PC action runs: what will happen, in plain words.
     /// `detail` is the exact command or file (a label and a code block).
-    Permit { action: String, detail: Option<(String, String)> },
+    Permit { action: String, detail: Option<(String, String)>, always: String },
     /// Something failed. `retry` is the question to ask again, if any.
     Error { message: String, retry: Option<String> },
 }
@@ -224,8 +224,8 @@ impl Card {
                 lit(question),
                 hint(progress.as_deref().unwrap_or("Thinking…"))
             )),
-            Card::Permit { action, detail } => Some(format!(
-                "root = Card([CardHeader({}, {}), {}Buttons([{}, {}, {}]), {}]){}{}{}",
+            Card::Permit { action, detail, always } => Some(format!(
+                "root = Card([CardHeader({}, {}), {}Buttons([{}, {}, {}, {}]), {}]){}{}{}{}",
                 lit(action),
                 lit(if detail.is_some() { "Allow this?" } else { "Allow this action on your PC?" }),
                 match detail {
@@ -238,10 +238,12 @@ impl Card {
                 },
                 control("once", "Allow once", "primary"),
                 control("task", "Allow for this task", "secondary"),
+                control("always", always, "secondary"),
                 control("deny", "Deny", "tertiary"),
                 hint("Enter to allow once · Esc to deny"),
                 control_stmt("once", actions::ALLOW_ONCE),
                 control_stmt("task", actions::ALLOW_TASK),
+                control_stmt("always", actions::ALLOW_ALWAYS),
                 control_stmt("deny", actions::DENY),
             )),
             Card::Error { message, retry } => {
@@ -642,6 +644,7 @@ impl View {
             return match tool.as_str() {
                 actions::ALLOW_ONCE if ours => Ok(Press::Permit(Permit::Once)),
                 actions::ALLOW_TASK if ours => Ok(Press::Permit(Permit::WholeTask)),
+                actions::ALLOW_ALWAYS if ours => Ok(Press::Permit(Permit::Always)),
                 actions::DENY if ours => Ok(Press::Permit(Permit::Deny)),
                 actions::NEW_CHAT if ours => Ok(Press::NewChat),
                 t if actions::INTERNAL.contains(&t) => Err(format!("a reply may not run the overlay's own `{t}`")),
@@ -992,7 +995,7 @@ mod tests {
     #[test]
     fn permit_card_and_example_chips_parse() {
         let mut v = View::new(1280, 720);
-        v.set(Card::Permit { action: "Click at (812, 440)".into(), detail: None }, vec![]).unwrap();
+        v.set(Card::Permit { action: "Click at (812, 440)".into(), detail: None, always: "Always allow clicks".into() }, vec![]).unwrap();
         v.settle();
         assert!(v.card_rect().is_some());
         v.set(
