@@ -832,7 +832,7 @@ checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
 [[package]]
 name = "openui-lang"
 version = "0.1.0"
-source = "git+https://github.com/maxmaster55/openui-weaver?rev=cb395bf44b07d384050e716a14c6a603614d57ba#cb395bf44b07d384050e716a14c6a603614d57ba"
+source = "git+https://github.com/maxmaster55/openui-weaver?rev=2a14557f54eb7a5a838fdb138807c8eca4b70c6a#2a14557f54eb7a5a838fdb138807c8eca4b70c6a"
 dependencies = [
  "regex",
  "serde_json",
@@ -841,7 +841,7 @@ dependencies = [
 [[package]]
 name = "openui-native"
 version = "0.1.0"
-source = "git+https://github.com/maxmaster55/openui-weaver?rev=cb395bf44b07d384050e716a14c6a603614d57ba#cb395bf44b07d384050e716a14c6a603614d57ba"
+source = "git+https://github.com/maxmaster55/openui-weaver?rev=2a14557f54eb7a5a838fdb138807c8eca4b70c6a#2a14557f54eb7a5a838fdb138807c8eca4b70c6a"
 dependencies = [
  "openui-lang",
  "resvg",
