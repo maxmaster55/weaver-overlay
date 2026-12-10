@@ -1,8 +1,8 @@
 [package]
 name = "weaver-overlay"
 version = "0.1.0"
-edition = "2021"
-license = "MIT"
+edition.workspace = true
+license.workspace = true
 description = "A screen-anchored OpenUI assistant overlay for Linux (X11 and layer-shell Wayland)"
 
 [dependencies]
@@ -10,10 +10,8 @@ openui-lang = { path = "../openui-lang" }
 openui-native = { path = "../openui-native" }
 weaver-motion = { git = "https://github.com/maxmaster55/weave-motion" }
 resvg = "0.51"
-tiny-skia = "0.12"
 ureq = { version = "3", features = ["json"] }
 serde_json.workspace = true
-skrifa = "0.50"
 base64 = "0.22"
 clap = { version = "4", features = ["derive"] }
 x11rb = { version = "0.13", features = ["shape"] }
