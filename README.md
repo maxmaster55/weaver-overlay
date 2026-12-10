@@ -10,7 +10,15 @@ as it streams in:
 - `Highlight`, `Arrow` and `Step` anchors are drawn on the screen itself,
   pointing at what the answer talks about.
 
-![demo](assets/demo.gif)
+The demo GIF is build output and is not committed. Render it over any
+screenshot (use a test screen, not your real desktop):
+
+```sh
+cargo run --release -p weaver-overlay -- render --screenshot shot.png \
+  --reply crates/weaver-overlay/examples/wifi-mint.oui --out target/overlay-frames
+ffmpeg -framerate 30 -i target/overlay-frames/frame-%04d.png \
+  -vf "split[a][b];[a]palettegen[p];[b][p]paletteuse" crates/weaver-overlay/assets/demo.gif
+```
 
 ## Run
 
