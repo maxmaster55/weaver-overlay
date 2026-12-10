@@ -20,9 +20,5 @@ wayland-client = "0.31"
 rustix = { version = "1", features = ["fs", "mm", "event", "net"] }
 wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 
-# The workspace's lints minus `unsafe_code = "forbid"`: the Wayland backend
-# maps shared memory and calls libxkbcommon, which needs `unsafe`.
-[lints.clippy]
-dbg_macro = "deny"
-todo = "deny"
-unimplemented = "deny"
+[lints]
+workspace = true

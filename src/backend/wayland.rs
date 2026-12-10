@@ -3,13 +3,15 @@
 //! wlr-screencopy. There is no global hotkey on Wayland: the compositor
 //! binds a key to `weaver-overlay ask`.
 
+// The only module that may: it maps shared memory and calls libxkbcommon.
+#![allow(unsafe_code)]
+
 use std::ffi::c_char;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::ptr::null_mut;
-use std::time::Duration;
 
 use resvg::tiny_skia::{FilterQuality, Pixmap, PixmapPaint, Transform};
-use rustix::fs::{ftruncate, memfd_create, MemfdFlags};
+use rustix::fs::{fcntl_add_seals, ftruncate, memfd_create, MemfdFlags, SealFlags};
 use rustix::mm::{mmap, munmap, MapFlags, ProtFlags};
 use wayland_client::globals::{registry_queue_init, GlobalList, GlobalListContents};
 use wayland_client::protocol::{
@@ -39,7 +41,7 @@ use xkbcommon_dl::{
     xkbcommon_option, XkbCommon,
 };
 
-use super::{bgrx_to_pixmap, clamp_damage, rgba_to_bgra, rgbx_to_pixmap, Backend, Input, Trigger};
+use super::{bgrx_to_pixmap, clamp_damage, rgba_to_bgra, rgbx_to_pixmap, Backend, Input, Rows, Trigger};
 use crate::anchors::Rect;
 use crate::machine::{Key, Keyboard};
 
@@ -49,18 +51,24 @@ fn err(what: &str) -> impl Fn(String) -> String + '_ {
     move |e| format!("Wayland: {what}: {e}")
 }
 
-/// Shared memory backing wl_shm buffers.
+/// Shared memory backing wl_shm buffers: `count` equal buffers that the
+/// compositor reads (or, for screencopy, writes) while it holds them.
 struct ShmFile {
     fd: OwnedFd,
     ptr: *mut u8,
     len: usize,
+    one: usize,
 }
 
 impl ShmFile {
-    fn new(len: usize) -> Result<ShmFile, String> {
-        let fd = memfd_create("weaver-overlay", MemfdFlags::CLOEXEC)
+    fn new(one: usize, count: usize) -> Result<ShmFile, String> {
+        let len = one * count;
+        let fd = memfd_create("weaver-overlay", MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING)
             .map_err(|e| err("memfd")(e.to_string()))?;
         ftruncate(&fd, len as u64).map_err(|e| err("size shm")(e.to_string()))?;
+        // The compositor gets the fd; once it cannot shrink the file, touching
+        // the mapping cannot SIGBUS.
+        fcntl_add_seals(&fd, SealFlags::SHRINK | SealFlags::SEAL).map_err(|e| err("seal shm")(e.to_string()))?;
         // SAFETY: a fresh shared mapping of a file we own and just sized.
         let ptr = unsafe {
             mmap(
@@ -77,19 +85,29 @@ impl ShmFile {
             fd,
             ptr: ptr.cast(),
             len,
+            one,
         })
     }
 
-    fn bytes(&mut self) -> &mut [u8] {
-        // SAFETY: the mapping lives as long as self and is `len` bytes.
-        unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) }
+    /// Buffer `i`, which the caller must know the compositor does not hold
+    /// (never attached, released, or a finished screencopy). The other
+    /// buffers stay out of the slice, so it never covers memory the
+    /// compositor may be reading.
+    fn buffer_mut(&mut self, i: usize) -> &mut [u8] {
+        assert!(i < self.len / self.one, "shm buffer {i} out of range");
+        // SAFETY: in bounds of the mapping, which lives as long as self; the
+        // file is sealed against shrinking; `&mut self` makes this the only
+        // slice into it, and the compositor is not using buffer `i`.
+        unsafe { std::slice::from_raw_parts_mut(self.ptr.add(self.one * i), self.one) }
     }
 }
 
 impl Drop for ShmFile {
     fn drop(&mut self) {
         // SAFETY: unmapping exactly what new() mapped.
-        let _ = unsafe { munmap(self.ptr.cast(), self.len) };
+        if let Err(e) = unsafe { munmap(self.ptr.cast(), self.len) } {
+            eprintln!("weaver-overlay: unmapping shm: {e}");
+        }
     }
 }
 
@@ -118,20 +136,30 @@ impl Xkb {
     }
 
     fn set_keymap(&mut self, fd: OwnedFd, size: usize) -> Result<(), String> {
-        // SAFETY: the compositor sends a NUL-terminated keymap of `size` bytes.
+        if size == 0 {
+            return Err("Wayland: the compositor sent an empty keymap".into());
+        }
+        // SAFETY: a private read-only mapping of `size` bytes of the fd.
         let map = unsafe { mmap(null_mut(), size, ProtFlags::READ, MapFlags::PRIVATE, &fd, 0) }
             .map_err(|e| err("mmap keymap")(e.to_string()))?;
-        // SAFETY: `map` is the keymap text; xkb copies what it needs.
+        // The protocol promises a trailing NUL; the length bound keeps xkb
+        // inside the mapping even when a compositor leaves it out.
+        // SAFETY: `size` readable bytes at `map`; xkb copies what it needs.
         let keymap = unsafe {
-            (self.lib.xkb_keymap_new_from_string)(
+            let text = std::slice::from_raw_parts(map as *const u8, size);
+            let len = text.iter().position(|&b| b == 0).unwrap_or(size);
+            (self.lib.xkb_keymap_new_from_buffer)(
                 self.ctx,
                 map as *const c_char,
+                len,
                 xkb_keymap_format::XKB_KEYMAP_FORMAT_TEXT_V1,
                 xkb_keymap_compile_flags::XKB_KEYMAP_COMPILE_NO_FLAGS,
             )
         };
         // SAFETY: unmapping what we mapped above.
-        let _ = unsafe { munmap(map, size) };
+        if let Err(e) = unsafe { munmap(map, size) } {
+            eprintln!("weaver-overlay: unmapping the keymap: {e}");
+        }
         if keymap.is_null() {
             return Err("Wayland: the compositor sent a keymap xkbcommon can't compile".into());
         }
@@ -234,6 +262,8 @@ pub struct Wayland {
     height: u32,
     buffers: Option<(ShmFile, WlShmPool, [WlBuffer; 2])>,
     next: usize,
+    /// Per buffer, the area where it no longer matches the latest frame.
+    stale: [Option<Rect>; 2],
 }
 
 fn bind<I>(
@@ -313,6 +343,7 @@ impl Wayland {
             height: 0,
             buffers: None,
             next: 0,
+            stale: [None; 2],
         };
         // The layer surface's first configure is the only way to learn the
         // logical screen size the overlay will get.
@@ -393,6 +424,9 @@ impl Wayland {
             layer.destroy();
             surface.destroy();
         }
+        // The next show starts from a cleared frame, so the buffers must catch up everywhere.
+        let screen = Rect { x: 0.0, y: 0.0, w: f64::from(self.width), h: f64::from(self.height) };
+        self.stale = [Some(screen); 2];
         self.flush()
     }
 
@@ -402,7 +436,7 @@ impl Wayland {
         }
         let stride = self.width as i32 * 4;
         let one = stride as usize * self.height as usize;
-        let file = ShmFile::new(one * 2)?;
+        let file = ShmFile::new(one, 2)?;
         let pool = self
             .shm
             .create_pool(file.fd.as_fd(), (one * 2) as i32, &self.qh, ());
@@ -456,7 +490,7 @@ impl Wayland {
             }
         };
         let size = stride as usize * h as usize;
-        let mut file = ShmFile::new(size)?;
+        let mut file = ShmFile::new(size, 1)?;
         let pool = self
             .shm
             .create_pool(file.fd.as_fd(), size as i32, &self.qh, ());
@@ -485,14 +519,12 @@ impl Wayland {
         if self.st.copy.failed {
             return Err("Wayland: the screen copy failed".into());
         }
+        let rows = if self.st.copy.y_invert { Rows::BottomUp } else { Rows::TopDown };
         let mut shot = if bgr_order {
-            rgbx_to_pixmap(file.bytes(), w, h, stride as usize)?
+            rgbx_to_pixmap(file.buffer_mut(0), w, h, stride as usize, rows)?
         } else {
-            bgrx_to_pixmap(file.bytes(), w, h, stride as usize)?
+            bgrx_to_pixmap(file.buffer_mut(0), w, h, stride as usize, rows)?
         };
-        if self.st.copy.y_invert {
-            shot = flip(&shot);
-        }
         // HiDPI: the overlay works in logical pixels, so the model must see
         // the screen at that size or its coordinates land in the wrong place.
         if (w, h) != (self.width, self.height) {
@@ -500,17 +532,6 @@ impl Wayland {
         }
         Ok(shot)
     }
-}
-
-fn flip(src: &Pixmap) -> Pixmap {
-    let mut out = Pixmap::new(src.width(), src.height()).expect("same size");
-    let row = src.width() as usize * 4;
-    let h = src.height() as usize;
-    for y in 0..h {
-        out.data_mut()[y * row..(y + 1) * row]
-            .copy_from_slice(&src.data()[(h - 1 - y) * row..(h - y) * row]);
-    }
-    out
 }
 
 fn scale_to(src: &Pixmap, w: u32, h: u32) -> Result<Pixmap, String> {
@@ -596,7 +617,7 @@ impl Backend for Wayland {
         self.roundtrip()?;
         // The compositor has unmapped the surface; give it a frame to repaint
         // before anything copies the screen.
-        std::thread::sleep(Duration::from_millis(60));
+        std::thread::sleep(super::REPAINT_WAIT);
         Ok(())
     }
 
@@ -614,6 +635,9 @@ impl Backend for Wayland {
             ));
         }
         self.ensure_buffers()?;
+        for stale in &mut self.stale {
+            *stale = Some(stale.map_or(damage, |s| s.union(&damage)));
+        }
         let i = self.next;
         if self.st.busy[i] {
             // The compositor still reads both buffers: drop this frame, the
@@ -621,9 +645,18 @@ impl Backend for Wayland {
             return Ok(());
         }
         self.next = 1 - i;
-        let one = self.width as usize * self.height as usize * 4;
+        let Some((x, y, w, h)) = self.stale[i].take().and_then(|r| clamp_damage(r, self.width, self.height)) else {
+            return Ok(());
+        };
         let (file, _, buffers) = self.buffers.as_mut().expect("ensured");
-        rgba_to_bgra(frame.data(), &mut file.bytes()[one * i..one * (i + 1)]);
+        // Buffer `i` is behind only inside its stale area; copy just that.
+        let row = self.width as usize * 4;
+        let (x0, x1) = (x as usize * 4, (x + w) as usize * 4);
+        let dst = file.buffer_mut(i);
+        for y in y as usize..(y + h) as usize {
+            let at = y * row;
+            rgba_to_bgra(&frame.data()[at + x0..at + x1], &mut dst[at + x0..at + x1]);
+        }
         let (surface, _) = self.surface.as_ref().expect("checked");
         let region = self.compositor.create_region(&self.qh, ());
         for r in input {
@@ -634,9 +667,7 @@ impl Backend for Wayland {
         surface.set_input_region(Some(&region));
         region.destroy();
         surface.attach(Some(&buffers[i]), 0, 0);
-        if let Some((x, y, w, h)) = clamp_damage(damage, self.width, self.height) {
-            surface.damage_buffer(x as i32, y as i32, w as i32, h as i32);
-        }
+        surface.damage_buffer(x as i32, y as i32, w as i32, h as i32);
         surface.commit();
         self.st.busy[i] = true;
         self.flush()
@@ -847,10 +878,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn flip_and_scale() {
-        let mut p = Pixmap::new(1, 2).unwrap();
-        p.data_mut()[..4].copy_from_slice(&[1, 2, 3, 255]);
-        assert_eq!(&flip(&p).data()[4..], &[1, 2, 3, 255]);
+    fn scale() {
         let s = scale_to(&Pixmap::new(4, 4).unwrap(), 2, 2).unwrap();
         assert_eq!((s.width(), s.height()), (2, 2));
     }
