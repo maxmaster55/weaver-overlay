@@ -1,0 +1,95 @@
+# weaver-overlay
+
+Ask about your screen, get an answer drawn on top of it. A hotkey captures the
+screen and sends it to a vision model. The model answers in
+[OpenUI Lang](../../../openui/spec/language.md), and the overlay draws the reply
+as it streams in:
+
+- the OpenUI components go in a floating card, in OpenUI's dark look (Inter,
+  accent `#155dfc`);
+- `Highlight`, `Arrow` and `Step` anchors are drawn on the screen itself,
+  pointing at what the answer talks about.
+
+![demo](assets/demo.gif)
+
+## Run
+
+```sh
+export NEBIUS_API_KEY=...          # or WEAVER_OVERLAY_KEY_VAR=NAME_OF_YOUR_VAR
+cargo run --release -p weaver-overlay -- daemon
+weaver-overlay ask "how do I connect to wifi?"   # or press the hotkey / your bind
+```
+
+- The model defaults to `Qwen/Qwen2.5-VL-72B-Instruct` on Nebius. Point it
+  elsewhere with `WEAVER_OVERLAY_BASE_URL` and `WEAVER_OVERLAY_MODEL`; any
+  OpenAI-compatible endpoint with vision works.
+- `--canned-reply examples/wifi-mint.oui` replays a reply file instead of
+  calling the model, so no key is needed.
+- `weaver-overlay prompt` prints the system prompt.
+- `weaver-overlay render --screenshot shot.png --reply r.oui --out frames/`
+  plays a reply over a screenshot without a display.
+
+Inter has to be installed (`Inter-{Regular,Medium,SemiBold}.ttf`, for example
+in `~/.local/share/fonts`). The overlay won't start without it rather than draw
+OpenUI in another font.
+
+## Where it runs
+
+| Desktop | Status | Notes |
+|---|---|---|
+| X11 (any WM) | ✅ verified live (Cinnamon) | built-in hotkey `Super+/` (`--hotkey`) |
+| sway | ✅ verified live (nested) | wlr-layer-shell + wlr-screencopy |
+| Hyprland | expected to work, untested | wlr-layer-shell + wlr-screencopy |
+| niri | expected to work, untested | wlr-layer-shell + wlr-screencopy |
+| KDE Plasma (Wayland) | expected to work with `--capture-cmd`, untested | has layer-shell but no wlr-screencopy |
+| GNOME (Wayland) | ❌ **unsupported** | Mutter has no wlr-layer-shell; the daemon exits with an error saying so. Use an X11 session. |
+
+Wayland has no global hotkeys, so bind `weaver-overlay ask` in your compositor.
+
+**sway** (`~/.config/sway/config`)
+```
+bindsym $mod+slash exec weaver-overlay ask
+```
+
+**Hyprland** (`~/.config/hypr/hyprland.conf`)
+```
+bind = SUPER, slash, exec, weaver-overlay ask
+```
+
+**niri** (`~/.config/niri/config.kdl`, inside `binds { }`)
+```
+Mod+Slash { spawn "weaver-overlay" "ask"; }
+```
+
+**KDE Plasma**: System Settings → Shortcuts → Add Command → `weaver-overlay ask`.
+Start the daemon with Spectacle doing the capture:
+```sh
+weaver-overlay daemon --capture-cmd 'spectacle -b -n -f -o {out}'
+```
+
+## What the card can draw
+
+The card is a stand-in for OpenUI's React renderer: same components, same
+tokens (from `react-ui/src/openui-defaults.scss` and `components/*/*.scss`).
+
+| Component | Drawn |
+|---|---|
+| Card, CardHeader, TextContent, Callout, Steps/StepsItem, Buttons, Button, Input, Stack | ✅ |
+| Highlight, Arrow, Step | ✅ on the screen, not in the card |
+| anything else (tables, charts, forms, …) | an `unsupported: <Name>` note in the card |
+
+- Buttons run `@ToAssistant("…")`: the message becomes the next user turn,
+  with a fresh screenshot. A button with no action sends its label, as in
+  OpenUI.
+- Other actions (`@OpenUrl`, `@Set`, …) show an error when pressed.
+- `$state`, queries and expressions are rejected with an error; the overlay
+  only evaluates literals, references, components and actions.
+
+## Develop
+
+```sh
+cargo test -p weaver-overlay
+cargo clippy --workspace --all-targets -- -D warnings
+crates/weaver-overlay/scripts/live-x11.sh      # on a real X11 session
+crates/weaver-overlay/scripts/live-sway.sh     # nested sway on X11
+```
