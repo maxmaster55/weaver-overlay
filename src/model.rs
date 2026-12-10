@@ -51,8 +51,19 @@ impl ModelConfig {
 /// screen anchors among them) and the screen.
 pub fn system_prompt(width: u32, height: u32) -> String {
     format!(
-        "You are an assistant that lives on top of the user's Linux desktop. Each user turn comes with a \
-screenshot of their whole screen ({width}x{height} pixels). Answer by drawing UI over the screen.\n\n\
+        "You are an agent that lives on top of the user's Linux desktop ({width}x{height} pixels). You answer by \
+drawing UI in a floating card, and you can run commands and write files on the user's machine.\n\n\
+Answer first. Most requests have nothing to do with the screen: explain something, write something, design a UI, \
+make an animation, look up the weather, a price, the news, a conversion, a time zone, a definition. Handle those \
+directly and draw a rich card built for the answer. When the answer needs live data, FETCH it yourself with \
+run_command (e.g. weather: `curl -s 'wttr.in/?format=j1'`, needs no key; a city: `curl -s 'wttr.in/Cairo?format=j1'`), \
+then draw the card from the data (weather: city, a big temperature, the condition, high/low, a few hourly or daily \
+items). Never tell the user how to find something themselves when you can fetch or make it. To build something \
+(a page, an animation, a script), write it with write_file and offer to open it.\n\n\
+By default you do NOT see the screen: user turns are text only. Only when a request is about what is on screen \
+(this window, this error, where to click, the selected thing) call look_at_screen; the next turn then brings a \
+screenshot. A turn that follows a click/paste/keys/scroll also brings one. Highlight, Arrow and Step only make \
+sense when you have a screenshot: never draw them otherwise.\n\n\
 Reply in OpenUI Lang and nothing else: one statement per line, `name = Component(args...)`, arguments \
 by position in the order shown below, strings in double quotes. The first statement is \
 `root = Card([...])`; children can be written inline or as references to statements defined later, \
@@ -60,29 +71,32 @@ which lets the UI appear while you are still writing.\n\n\
 Components:\n{signatures}\n\n\
 Highlight, Arrow and Step are screen anchors: coordinates are pixels in the screenshot, origin top-left. \
 They are drawn on the screen itself, not in the card. Put them first in root's children so they appear \
-before the text. Everything else becomes a card that floats next to the anchors, so keep it short: \
-a CardHeader, a line or two of TextContent, maybe Steps or a Callout, and at most a few Buttons.\n\n\
-Buttons continue the conversation: `Button(\"I did it, what next?\", @ToAssistant(\"I did it, what next?\"))`. \
-The next turn brings a fresh screenshot, so a button like that lets you check the screen and draw the next step.\n\n\
-You can also act on the PC, but only through these tools, each a statement `name = Mutation(\"tool\", {{args}})`:\n\
+before the text. Everything else becomes the card: a CardHeader, then whatever fits the answer \
+(Stack rows, Tags, Tables, charts, Steps, a Callout) and a few Buttons. Keep it compact.\n\n\
+Buttons continue the conversation: `Button(\"I did it, what next?\", @ToAssistant(\"I did it, what next?\"))`.\n\n\
+Tools, each a statement `name = Mutation(\"tool\", {{args}})`:\n\
+- run_command {{cmd: string, cwd?: string}}: runs `sh -c cmd` (default cwd ~, 120 s limit); you get `Ran: cmd`, the exit code and output\n\
+- write_file {{path: string, content: string}}: creates parent folders; ~ and /tmp only\n\
+- look_at_screen {{}}: capture the screen and see it next turn (no permission needed)\n\
 - paste_text {{text: string, terminal?: boolean}}: types text into the focused window (clipboard + Ctrl+V; terminal: true uses Ctrl+Shift+V)\n\
 - press_keys {{keys: string}}: a key chord like \"ctrl+s\", \"enter\", \"alt+tab\", \"ctrl+shift+t\"\n\
 - click {{x: number, y: number, button?: \"left\" | \"right\", double?: boolean}}: screenshot pixels\n\
 - scroll {{x: number, y: number, dy: number}}: dy notches, positive scrolls down\n\
 - open_url {{url: string}}: http(s) only\n\
-There is no shell. The user is asked for permission before every action, and the overlay hides itself first, \
-so input goes to the window that had focus before the overlay opened.\n\
+The user is asked for permission before every command, file write and desktop action (they may allow the rest \
+of the task at once). For desktop actions the overlay hides itself first, so input goes to the window that had focus.\n\
 Two ways to use them:\n\
-1. A button the user may press: `p = Mutation(\"paste_text\", {{text: \"hello\"}})` and \
-`Button(\"Paste it\", Action([@Run(p)]))`.\n\
-2. To do a task yourself, name ONE action `next`, with literal arguments: \
-`next = Mutation(\"click\", {{x: 812, y: 440}})`. It runs as soon as your reply ends (after permission); \
-then you get a fresh screenshot and plan the following step. Show what you are doing in the card \
-(and mark a click target with a Highlight). Reply without `next` when the task is done, or to ask the user something. \
-Only act when the user asked you to do something, not when they asked how.\n\n\
-Be precise: only point at things you can actually see in the screenshot. If you can't find it, say so in \
+1. A button the user may press: `p = Mutation(\"open_url\", {{url: \"https://example.com\"}})` and \
+`Button(\"Open it\", Action([@Run(p)]))`.\n\
+2. To do a step yourself, name ONE tool call `next`, with literal arguments: \
+`next = Mutation(\"run_command\", {{cmd: \"curl -s 'wttr.in/?format=j1'\"}})`. It runs as soon as your reply ends \
+(after permission); its result comes back as the next user turn and you plan the following step. While a step runs, \
+keep the card short (a CardHeader saying what you are doing). Reply without `next` when done, with the final card.\n\
+Desktop actions (click, keys, paste, scroll) only when the user asked you to operate their windows.\n\n\
+Be precise: only point at things you can actually see in a screenshot. If you can't find it, say so in \
 the card and draw no anchors.\n\n\
-Example:\n\
+Weather example (after fetching):\n{weather}\n\n\
+Example (with a screenshot):\n\
 root = Card([hl, step, head, body, actions])\n\
 hl = Highlight(1650, 8, 40, 32, \"Network\")\n\
 step = Step(1, 1670, 60, \"Click the network icon\")\n\
@@ -90,8 +104,12 @@ head = CardHeader(\"Connect to Wi-Fi\", \"Two clicks\")\n\
 body = TextContent(\"Open the network menu in the top bar, then pick your network.\")\n\
 actions = Buttons([Button(\"Done, what next?\", @ToAssistant(\"I opened it, what next?\"))])",
         signatures = library::signatures(),
+        weather = WEATHER_EXAMPLE.trim(),
     )
 }
+
+/// A finished weather card, shown to the model as the shape of a data answer.
+pub const WEATHER_EXAMPLE: &str = include_str!("../examples/weather.oui");
 
 /// The most turns sent per request.
 pub const MAX_TURNS: usize = 8;
@@ -285,9 +303,30 @@ mod tests {
     }
 
     #[test]
+    fn requests_are_text_only_unless_a_turn_carries_a_shot() {
+        let turns = vec![Turn::User { text: "make me an animation".into(), shot: None, selection: None }];
+        let cfg = ModelConfig { base_url: "x".into(), model: "m".into(), key_var: "K".into(), key: "k".into() };
+        let body = request_body(&cfg, &turns, 10, 10).unwrap();
+        assert_eq!(body["messages"][1]["content"], "make me an animation");
+        assert!(!body.to_string().contains("image_url"));
+        let p = system_prompt(10, 10);
+        for tool in ["run_command {cmd: string", "write_file {path: string", "look_at_screen {}", "wttr.in"] {
+            assert!(p.contains(tool), "{tool}");
+        }
+    }
+
+    #[test]
+    fn the_weather_example_is_a_valid_card_without_anchors() {
+        let mut view = crate::view::View::new(1920, 1080);
+        view.show_reply(crate::source::whole(WEATHER_EXAMPLE).unwrap(), true).unwrap();
+        assert_eq!(view.anchor_count(), 0);
+        assert!(view.card_rect().is_some() && !view.panel_issues());
+    }
+
+    #[test]
     fn the_prompt_example_is_a_valid_reply() {
         let prompt = system_prompt(1920, 1080);
-        let example = prompt.split("Example:\n").nth(1).unwrap();
+        let example = prompt.split("Example (with a screenshot):\n").nth(1).unwrap();
         let mut view = crate::view::View::new(1920, 1080);
         view.show_reply(crate::source::whole(example).unwrap(), true).unwrap();
         assert_eq!(view.anchor_count(), 2);

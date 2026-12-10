@@ -57,7 +57,7 @@ fn write_file(path: &str, content: &str) -> Result<String, String> {
 pub fn run_command(cmd: &str, cwd: Option<&str>, cancel: &AtomicBool, timeout: Duration) -> String {
     let home = home();
     let dir = match cwd {
-        Some(c) if c == "~" => home.clone(),
+        Some("~") => home.clone(),
         Some(c) => c.strip_prefix("~/").map_or_else(|| c.to_owned(), |rest| format!("{home}/{rest}")),
         None => home,
     };
