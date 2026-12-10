@@ -2,7 +2,8 @@
 
 Ask about your screen, get an answer drawn on top of it. A hotkey captures the
 screen and sends it to a vision model. The model answers in
-[OpenUI Lang](../../../openui/spec/language.md), and the overlay draws the reply
+[OpenUI Lang](https://github.com/thesysdev/openui) (the spec is
+`spec/language.md` in that repo), and the overlay draws the reply
 as it streams in:
 
 - the OpenUI components go in a floating card, in OpenUI's dark look (Inter,
@@ -77,21 +78,35 @@ weaver-overlay daemon --capture-cmd 'spectacle -b -n -f -o {out}'
 
 ## What the card can draw
 
-The card is a stand-in for OpenUI's React renderer: same components, same
-tokens (from `react-ui/src/openui-defaults.scss` and `components/*/*.scss`).
+The card is an [openui-native](../openui-native/README.md) `Surface`: OpenUI's
+components in OpenUI's dark tokens. Replies are parsed and evaluated by
+openui-lang, so `$state`, expressions and forms work as in OpenUI. The overlay
+provides no tools: a reply that calls `Query`/`Mutation` panics (openui-native's
+`NoTools`), which stops the daemon.
 
 | Component | Drawn |
 |---|---|
-| Card, CardHeader, TextContent, Callout, Steps/StepsItem, Buttons, Button, Input, Stack | ✅ |
+| everything openui-native draws (cards, text, callouts, steps, buttons, forms, tables, charts, tabs, …; see its coverage table) | ✅ in the card |
 | Highlight, Arrow, Step | ✅ on the screen, not in the card |
-| anything else (tables, charts, forms, …) | an `unsupported: <Name>` note in the card |
+| anything else | an `unsupported: <Name>` note in the card |
 
-- Buttons run `@ToAssistant("…")`: the message becomes the next user turn,
-  with a fresh screenshot. A button with no action sends its label, as in
-  OpenUI.
-- Other actions (`@OpenUrl`, `@Set`, …) show an error when pressed.
-- `$state`, queries and expressions are rejected with an error; the overlay
-  only evaluates literals, references, components and actions.
+- Buttons run their action plan in the runtime. `@ToAssistant("…")` (or no
+  action: the label is sent, as in OpenUI) becomes the next user turn, with a
+  fresh screenshot. A plan that ends in any other event (`@OpenUrl`, …) shows
+  an error; `@Set` and other state changes just update the card.
+
+## How a reply streams
+
+Model tokens arrive on their own thread and are queued, not parsed. Once per
+frame `UiSource` feeds what arrived to one `openui_lang` `StreamParser`, which
+re-parses only the statements still being written, and the card is updated
+with the result (user input and running springs survive). When the model
+finishes, `UiSource::finish` parses strictly: a cut-off reply or a parse issue
+other than an unknown component is an error card.
+
+The card's raster is cached by openui-native and re-rendered only when it
+changed; each frame only the screen area that changed is cleared and redrawn,
+and only that damage is sent to X11 or Wayland.
 
 ## Develop
 
