@@ -370,7 +370,7 @@ impl Wayland {
             // On-demand needs layer-shell v4; older compositors get no
             // keyboard while a reply shows (Escape then needs `dismiss`).
             Keyboard::OnDemand if version >= 4 => KeyboardInteractivity::OnDemand,
-            Keyboard::OnDemand => KeyboardInteractivity::None,
+            Keyboard::OnDemand | Keyboard::Passive => KeyboardInteractivity::None,
         }
     }
 

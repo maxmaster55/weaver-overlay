@@ -19,7 +19,8 @@ use openui_lang::parser::ParseResult;
 use crate::actions::{self, PcAction};
 use crate::anchors::{Anchor, AnchorShape, Point, Rect};
 use crate::backend::{self, Backend, Input, Trigger};
-use crate::machine::{reduce, Effect, Event, Key, State, Turn};
+use crate::ball::{self, Activity, Ball, BallOptions, Scene};
+use crate::machine::{reduce, Effect, Event, Key, Keyboard, Shot, State, Turn};
 use crate::model::{self, ModelConfig};
 use crate::source::UiSource;
 use crate::view::{Card, Press, View};
@@ -108,6 +109,8 @@ pub struct DaemonOptions {
     pub replies: Replies,
     /// Kinds of PC action allowed for good ("Always allow").
     pub permissions: crate::permissions::Permissions,
+    /// The smart ball (`--ball`, `--ball-size`, `--ball-corner`).
+    pub ball: BallOptions,
 }
 
 enum ModelMsg {
@@ -145,6 +148,12 @@ pub struct Daemon {
     finished: Option<ParseResult>,
     /// Last drawn reply, so denying permission can restore it.
     shown_reply: Option<ParseResult>,
+    /// When the card collapses into the smart ball.
+    ball: Ball,
+    /// The keyboard the state machine last asked for (the ball overrides it).
+    keyboard: Keyboard,
+    /// The latest capture this conversation took, to place the ball by.
+    last_shot: Option<Shot>,
 }
 
 impl Drop for Daemon {
@@ -201,6 +210,9 @@ impl Daemon {
             quit: false,
             finished: None,
             shown_reply: None,
+            ball: Ball::default(),
+            keyboard: Keyboard::OnDemand,
+            last_shot: None,
         })
     }
 
@@ -222,7 +234,8 @@ impl Daemon {
         let mut last = Instant::now();
         while !self.quit {
             self.backend.flush()?;
-            let animating = self.state.on_screen() && self.dirty;
+            // Busy and not yet a ball: wake to collapse it on time.
+            let animating = self.state.on_screen() && (self.dirty || self.ball.deadline().is_some());
             let timeout = animating.then_some(Timespec {
                 tv_sec: 0,
                 tv_nsec: frame.as_nanos() as i64,
@@ -320,6 +333,14 @@ impl Daemon {
                 Ok(Press::Act(action)) => self.event(Event::Requested(action)),
                 Ok(Press::Permit(p)) => self.event(Event::Permit(p)),
                 Ok(Press::NewChat) => self.event(Event::NewChat),
+                Ok(Press::Ball) => {
+                    // Back to the card with the current progress; Escape stops again.
+                    self.ball.open();
+                    self.view.expand();
+                    self.backend.show(self.keyboard)?;
+                    self.dirty = true;
+                    Ok(())
+                }
                 Ok(Press::Card | Press::Outside) => {
                     self.dirty = true;
                     Ok(())
@@ -445,6 +466,7 @@ impl Daemon {
                     Ok(px) if (px.width(), px.height()) == self.backend.size() => {
                         let shot = Arc::new(px);
                         self.view.backdrop(shot.clone());
+                        self.last_shot = Some(shot.clone());
                         Event::Captured {
                             shot,
                             selection: sel,
@@ -460,7 +482,10 @@ impl Daemon {
                 }))
             }
             Effect::ShowOverlay(keyboard) => {
-                self.backend.show(keyboard)?;
+                self.keyboard = keyboard;
+                // Back from acting with the ball up: it reappears in its corner.
+                let ball = self.ball.collapsed() && matches!(self.activity(), Activity::Busy(_));
+                self.backend.show(if ball { Keyboard::Passive } else { keyboard })?;
                 self.dirty = true;
                 Ok(None)
             }
@@ -581,9 +606,63 @@ impl Daemon {
         });
     }
 
+    fn activity(&self) -> Activity {
+        let drawn = self.view.card() == &Card::Reply || self.view.anchor_count() > 0;
+        ball::activity(&self.state, drawn)
+    }
+
+    /// Collapse the card into the ball, or bring it back, as the agent's
+    /// activity asks.
+    fn sync_ball(&mut self) -> Result<(), String> {
+        if !self.opts.ball.enabled {
+            return Ok(());
+        }
+        let activity = self.activity();
+        if activity == Activity::Hidden {
+            self.last_shot = None;
+            self.view.drop_ball();
+        }
+        let was = self.ball.collapsed();
+        let now = self.ball.update(activity, Instant::now());
+        let shown = self.state.on_screen();
+        if now && !was {
+            let (w, h) = self.backend.size();
+            let corner = match self.opts.ball.corner {
+                Some(c) => c,
+                None => {
+                    let desktop = self.backend.desktop();
+                    ball::pick_corner(&Scene {
+                        width: f64::from(w),
+                        height: f64::from(h),
+                        shot: self.last_shot.as_deref(),
+                        windows: &desktop.windows,
+                        pointer: desktop.pointer,
+                        active: desktop.active,
+                    })
+                }
+            };
+            let to = corner.square(f64::from(w), f64::from(h), self.opts.ball.diameter(), ball::INSET);
+            // Collapsing while hidden (acting): it reappears in place.
+            self.view.collapse(to, self.ball.orb(), self.opts.ball.size, shown);
+            if shown {
+                self.backend.show(Keyboard::Passive)?;
+            }
+            self.dirty = true;
+        } else if !now && was {
+            self.view.expand();
+            if shown {
+                self.backend.show(self.keyboard)?;
+            }
+            self.dirty = true;
+        }
+        self.view.ball_state(self.ball.orb());
+        Ok(())
+    }
+
     /// Make the view show the state.
     fn sync_view(&mut self) -> Result<(), String> {
         self.dirty = true;
+        self.sync_ball()?;
         let shown = match &self.state {
             State::Idle { .. }
             | State::Capturing { .. }
@@ -666,7 +745,14 @@ impl Daemon {
     }
 
     fn tick(&mut self, dt: f64) -> Result<(), String> {
-        if !self.state.on_screen() || !self.dirty {
+        if !self.state.on_screen() {
+            return Ok(());
+        }
+        // The collapse delay runs out between events.
+        if self.ball.deadline().is_some() {
+            self.sync_ball()?;
+        }
+        if !self.dirty {
             return Ok(());
         }
         // Tokens arrive faster than frames: parse what came in since the last frame once.
@@ -674,6 +760,8 @@ impl Daemon {
             if let Err(e) = self.view.show_reply(reply, false) {
                 eprintln!("weaver-overlay: partial reply not drawable yet: {e}");
             }
+            // A plain answer starting to render brings the card back.
+            self.sync_ball()?;
         }
         let moving = self.view.advance(dt);
         if matches!(self.state, State::Dismissing { .. }) && self.view.faded_out() {

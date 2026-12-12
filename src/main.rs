@@ -4,6 +4,7 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand};
 
 use weaver_overlay::backend::Kind;
+use weaver_overlay::ball::{BallOptions, Corner};
 use weaver_overlay::daemon::{self, Daemon, DaemonOptions, Replies, Request};
 use weaver_overlay::headless::{self, RenderOptions};
 use weaver_overlay::model::ModelConfig;
@@ -38,6 +39,19 @@ enum Cmd {
         canned_rate: usize,
         #[arg(long)]
         socket: Option<PathBuf>,
+        /// Collapse the card into an orb while the agent works on its own
+        /// (the default; WEAVER_OVERLAY_BALL=0 turns it off unless --ball is given).
+        #[arg(long, overrides_with = "no_ball")]
+        ball: bool,
+        /// Keep the full card on screen while the agent works.
+        #[arg(long, overrides_with = "ball")]
+        no_ball: bool,
+        /// The orb's size in pixels.
+        #[arg(long, default_value_t = weaver_overlay::ball::SIZE)]
+        ball_size: f64,
+        /// Where the orb goes: auto (the least busy corner), tl, tr, bl or br.
+        #[arg(long, default_value = "auto")]
+        ball_corner: String,
     },
     /// Trigger the overlay: ask a question, or open the prompt.
     Ask {
@@ -101,7 +115,9 @@ enum Cmd {
         question: String,
         #[arg(long, default_value_t = 2.0)]
         hold: f64,
-        /// Show the overlay's own card instead: prompt, permit or error.
+        /// Show the overlay's own card instead: prompt, permit or error; or
+        /// `ball`: the thinking card collapsing into the smart ball, flying to
+        /// a corner and coming back (the reply file is ignored).
         #[arg(long)]
         card: Option<String>,
     },
@@ -126,8 +142,19 @@ fn run(cli: Cli) -> Result<(), String> {
             canned_reply,
             canned_rate,
             socket,
+            ball,
+            no_ball,
+            ball_size,
+            ball_corner,
         } => {
             let kind = backend_kind(backend)?;
+            if !(16.0..=256.0).contains(&ball_size) {
+                return Err(format!("--ball-size {ball_size}: expected 16 to 256 pixels"));
+            }
+            let mut ball_opts = BallOptions { enabled: !no_ball, size: ball_size, corner: Corner::parse(&ball_corner)? };
+            if !ball {
+                ball_opts = ball_opts.with_env(std::env::var("WEAVER_OVERLAY_BALL").ok().as_deref());
+            }
             let replies = match canned_reply {
                 Some(path) => Replies::Canned {
                     path,
@@ -145,6 +172,7 @@ fn run(cli: Cli) -> Result<(), String> {
                     Some(p) => weaver_overlay::permissions::Permissions::load(&p),
                     None => weaver_overlay::permissions::Permissions::in_memory(),
                 },
+                ball: ball_opts,
             };
             let mut d = Daemon::start(opts)?;
             eprintln!("{}", d.describe());

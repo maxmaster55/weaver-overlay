@@ -30,6 +30,15 @@ pub enum Input {
     Hotkey,
 }
 
+/// What a backend can cheaply tell about the desktop, in screen pixels.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Desktop {
+    /// Mapped top-level windows.
+    pub windows: Vec<Rect>,
+    pub pointer: Option<(f64, f64)>,
+    pub active: Option<Rect>,
+}
+
 /// How the overlay gets triggered on this backend.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Trigger {
@@ -68,6 +77,11 @@ pub trait Backend: Control {
     /// Show `frame` (premultiplied RGBA, screen sized). Only `damage`
     /// changed since the last frame; only `input` takes the pointer.
     fn present(&mut self, frame: &Pixmap, damage: Rect, input: &[Rect]) -> Result<(), String>;
+    /// Cheap facts about the desktop for placing the ball (never a capture).
+    /// Backends that can't know (Wayland) say nothing.
+    fn desktop(&mut self) -> Desktop {
+        Desktop::default()
+    }
     /// The whole screen as it looks now.
     fn capture(&mut self) -> Result<Pixmap, String>;
 }

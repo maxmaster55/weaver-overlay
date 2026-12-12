@@ -62,6 +62,10 @@ pub enum Keyboard {
     /// Only Escape (and typing once the user clicks the card) reaches the
     /// overlay; the desktop keeps the keyboard.
     OnDemand,
+    /// The smart ball is up: no key reaches the overlay, not even Escape,
+    /// so the user keeps working. Clicking the orb brings the card back
+    /// ([`OnDemand`](Keyboard::OnDemand) again).
+    Passive,
 }
 
 /// What to do once the screen is captured.

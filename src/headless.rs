@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 
 use resvg::tiny_skia::Pixmap;
 
+use crate::ball::{self, OrbState};
 use crate::source::UiSource;
 use crate::view::{Card, View};
 
@@ -21,7 +22,10 @@ pub struct RenderOptions {
     pub hold: f64,
     /// Show one of the overlay's own cards instead of playing a reply:
     /// `prompt`, `permit` (the reply file is the command) or `error` (the
-    /// reply file is the failure message).
+    /// reply file is the failure message); or `ball`: the thinking card
+    /// collapses into the smart ball, flies to the least busy corner of the
+    /// screenshot and comes back as the permission card (reply file = the
+    /// command).
     pub card: Option<String>,
 }
 
@@ -35,7 +39,7 @@ fn own_card(kind: &str, text: &str, question: &str) -> Result<Card, String> {
             Card::Permit { action: action.describe(), detail: action.detail(), always: action.always_label().into() }
         }
         "error" => Card::Error { message: text.to_owned(), retry: Some(question.to_owned()) },
-        other => return Err(format!("--card {other}: expected prompt, permit or error")),
+        other => return Err(format!("--card {other}: expected prompt, permit, error or ball")),
     })
 }
 
@@ -67,6 +71,34 @@ pub fn render(opts: &RenderOptions) -> Result<usize, String> {
         Ok(())
     };
 
+    if opts.card.as_deref() == Some("ball") {
+        let frames = |s: f64| (s * opts.fps as f64).round() as u32;
+        view.set(Card::Thinking { question: opts.question.clone(), progress: Some("Step 2 · Running the tests".into()) }, vec![])?;
+        for _ in 0..frames(0.5) {
+            view.advance(dt);
+            write(&mut view)?;
+        }
+        let (w, h) = (f64::from(shot.width()), f64::from(shot.height()));
+        let corner = ball::pick_corner(&ball::Scene { width: w, height: h, shot: Some(&shot), ..ball::Scene::default() });
+        let size = ball::SIZE;
+        let to = corner.square(w, h, size + 2.0 * ball::PAD, ball::INSET);
+        view.collapse(to, OrbState::Working, size, true);
+        for i in 0..frames(1.6) {
+            if i == frames(0.9) {
+                view.ball_state(OrbState::Searching);
+            }
+            view.advance(dt);
+            write(&mut view)?;
+        }
+        // The agent needs the user: back as the permission card.
+        view.set(own_card("permit", &reply, &opts.question)?, vec![])?;
+        view.expand();
+        for _ in 0..frames(0.6 + opts.hold) {
+            view.advance(dt);
+            write(&mut view)?;
+        }
+        return Ok(n);
+    }
     if let Some(kind) = &opts.card {
         view.set(own_card(kind, &reply, &opts.question)?, vec![])?;
         for _ in 0..((opts.hold + 0.5) * opts.fps as f64) as u32 {

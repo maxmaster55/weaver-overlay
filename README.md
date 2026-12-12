@@ -30,6 +30,38 @@
 All images are real output of `weaver-overlay render` (see [Develop](#develop)) over a plain gradient
 background.
 
+## Smart ball
+
+While the agent works on its own (waiting for the model, running a command,
+clicking or typing), the card collapses into a 56 px
+[weaver-orbs](https://github.com/maxmaster55/weaver-orbs) orb on a dark round
+backdrop, in the least busy screen corner. It waits 600 ms first, so a quick
+answer never flashes a ball. When the agent needs you (a permission, the
+answer, an error, an interactive card) it flies back and opens into the card.
+All of this is one critically damped spring (~0.3 s, no bounce).
+
+![The smart ball in the bottom-right corner](docs/ball.png)
+
+- **The orb shows what is happening:** *Breathing* while waiting for an answer, or
+  *Solving* inside a task. *Composing* while the reply streams. *Listening* during a
+  capture. *Weaving* for clicks, keys and pastes. *Working* for commands and file
+  writes. *Searching* for URLs and `curl`/`wget`.
+- **Picking the corner:** if the conversation already took a screenshot, the
+  ball uses the corner (240×240) with the fewest edges in that screenshot.
+  Otherwise, on X11, it uses the corner with the fewest windows
+  (`_NET_CLIENT_LIST`) covering it or crossing it. It avoids the pointer's
+  corner and the active window's title-bar buttons. When nothing is known,
+  it picks bottom-right. The ball never captures the screen just for this.
+- **Your keyboard stays yours:** while the ball is up, the overlay grabs no
+  keys, not even Esc, and only the ball itself takes clicks. **Click the ball**
+  to bring back the card with the current progress. Esc then stops the task,
+  as before.
+- `--no-ball`, or `WEAVER_OVERLAY_BALL=0`, keeps the full card on screen.
+  `--ball` overrides the environment variable. `--ball-size 56` sets the orb's
+  size, and `--ball-corner auto|tl|tr|bl|br` sets its corner.
+- `weaver-overlay render --card ball --screenshot shot.png --reply cmd.txt --out frames/`
+  renders the collapse → fly → return sequence without a display.
+
 ## Safety first
 
 The agent cannot act without asking. Its tools are `run_command`, `write_file`, `paste_text`,

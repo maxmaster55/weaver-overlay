@@ -16,9 +16,11 @@ use openui_native::theme as tok;
 use openui_native::{esc, motion, paint_svg, NoTools, Surface};
 use resvg::tiny_skia::{self, BlendMode, FilterQuality, Paint, Pattern, Pixmap, PixmapMut, SpreadMode, Transform};
 use weaver_motion::Animated;
+use weaver_orbs::Orb;
 
 use crate::actions::{self, PcAction};
 use crate::anchors::{self, Anchor, AnchorShape, Rect};
+use crate::ball::OrbState;
 use crate::machine::Permit;
 use crate::library::{library, ANCHORS};
 use crate::machine::Shot;
@@ -305,6 +307,72 @@ pub struct View {
     frame: Pixmap,
     /// What `frame` shows outside transparency, to clear next time.
     drawn: Option<Rect>,
+    /// The smart ball, once the card has collapsed into it (or is coming back).
+    ball: Option<BallView>,
+}
+
+/// The card collapsed into an orb on a dark backdrop. One `motion::ui`
+/// spring drives the morph: the shape shrinks to a circle where the card is
+/// (cross-fading with it), then flies to the corner; on the way back it
+/// flies first and opens into the card last.
+struct BallView {
+    orb: Orb,
+    /// 0: the card, 1: the ball in its corner.
+    morph: Animated<f64>,
+    /// The backdrop's square in its corner.
+    to: Rect,
+    /// Where the card was (or would be) when it collapsed.
+    from: Rect,
+    /// Scratch for the orb's pixels.
+    px: Pixmap,
+}
+
+/// The ball's backdrop: dark and translucent, readable on any wallpaper.
+const BALL_FILL: (u8, u8, u8, f32) = (16, 18, 24, 0.78);
+/// A hairline that keeps the dark backdrop visible on a dark wallpaper.
+const BALL_EDGE: (u8, u8, u8, f32) = (255, 255, 255, 0.22);
+/// The share of the morph spent changing shape in place.
+const SHRINK: f64 = 0.4;
+/// The share of the shape change spent cross-fading the card and backdrop.
+const FADE: f64 = 0.35;
+/// The card's corner radius as the ball starts from it.
+const CARD_RADIUS: f64 = 16.0;
+
+fn lerp(a: f64, b: f64, t: f64) -> f64 {
+    a + (b - a) * t
+}
+
+impl BallView {
+    /// How far the shape has shrunk to a circle (the first 40% of the
+    /// morph) and how far it has flown (the rest).
+    fn phases(&self) -> (f64, f64) {
+        let m = self.morph.value().clamp(0.0, 1.0);
+        ((m / SHRINK).min(1.0), ((m - SHRINK) / (1.0 - SHRINK)).max(0.0))
+    }
+
+    /// How far the card has faded into the backdrop: this happens first, at
+    /// the card's own bounds, so the two never show different shapes.
+    fn fade(&self) -> f64 {
+        (self.phases().0 / FADE).min(1.0)
+    }
+
+    /// The backdrop's rectangle and corner radius this frame.
+    fn shape(&self) -> (Rect, f64) {
+        let (shrink, fly) = self.phases();
+        let shrink = ((shrink - FADE) / (1.0 - FADE)).max(0.0);
+        let (f, t) = (self.from, self.to);
+        let w = lerp(f.w, t.w, shrink);
+        let h = lerp(f.h, t.h, shrink);
+        let cx = lerp(f.x + f.w / 2.0, t.x + t.w / 2.0, fly);
+        let cy = lerp(f.y + f.h / 2.0, t.y + t.h / 2.0, fly);
+        let r = lerp(CARD_RADIUS, t.w / 2.0, shrink).min(w.min(h) / 2.0);
+        (Rect { x: cx - w / 2.0, y: cy - h / 2.0, w, h }, r)
+    }
+
+    /// Fully a ball (or heading to be one).
+    fn up(&self) -> bool {
+        self.morph.target() >= 1.0
+    }
 }
 
 impl View {
@@ -327,6 +395,7 @@ impl View {
             clock: 0.0,
             frame: Pixmap::new(width, height).expect("screen size is non-zero"),
             drawn: None,
+            ball: None,
         }
     }
 
@@ -508,6 +577,58 @@ impl View {
         self.card_w.target()
     }
 
+    /// Collapse the card into the smart ball, flying to `to` (the backdrop's
+    /// square). `animate: false` puts it there at once (the overlay was
+    /// hidden, or motion is reduced).
+    pub fn collapse(&mut self, to: Rect, state: OrbState, size: f64, animate: bool) {
+        let from = self.card_rect().unwrap_or_else(|| self.card_home(to.w));
+        let mut orb = Orb::new(state).size(size as f32).dark(true).glow(None);
+        orb.set_state(state);
+        let side = (size + 8.0).ceil() as u32;
+        let morph = Animated::resting(if animate { 0.0 } else { 1.0 }, motion::ui());
+        let mut b = BallView { orb, morph, to, from, px: Pixmap::new(side, side).expect("orb size is non-zero") };
+        b.morph.set_target(1.0);
+        self.ball = Some(b);
+    }
+
+    /// The orb shows what the agent does now (cross-morphs).
+    pub fn ball_state(&mut self, state: OrbState) {
+        if let Some(b) = &mut self.ball {
+            if b.orb.state() != state {
+                b.orb.set_state(state);
+            }
+        }
+    }
+
+    /// Fly the ball back and open it into the card.
+    pub fn expand(&mut self) {
+        if let Some(b) = &mut self.ball {
+            b.morph.set_target(0.0);
+        }
+    }
+
+    /// Forget the ball at once (the overlay went away).
+    pub fn drop_ball(&mut self) {
+        self.ball = None;
+    }
+
+    /// The ball is up, or on its way there.
+    pub fn ball_up(&self) -> bool {
+        self.ball.as_ref().is_some_and(BallView::up)
+    }
+
+    /// The ball's backdrop on screen this frame.
+    pub fn ball_rect(&self) -> Option<Rect> {
+        self.ball.as_ref().map(|b| b.shape().0)
+    }
+
+    /// Where a card would sit when there is none yet: a `side` square
+    /// where cards open.
+    fn card_home(&self, side: f64) -> Rect {
+        let (sw, sh) = (f64::from(self.width), f64::from(self.height));
+        Rect { x: (sw - side) / 2.0, y: (sh / 3.0 - side / 2.0).max(GAP), w: side, h: side }
+    }
+
     /// Fade everything out (Escape).
     pub fn fade_out(&mut self) {
         self.opacity.set_target(0.0);
@@ -535,6 +656,12 @@ impl View {
         self.retarget_height();
         self.card_h = Animated::resting(self.card_h.target(), motion::ui());
         self.card_at = self.place_card();
+        if let Some(b) = &mut self.ball {
+            b.morph = Animated::resting(b.morph.target(), motion::ui());
+        }
+        if self.ball.as_ref().is_some_and(|b| !b.up()) {
+            self.ball = None;
+        }
     }
 
     /// Step all animations by `dt` seconds. True while anything moves.
@@ -569,6 +696,20 @@ impl View {
                 moving |= d.progress.advance(dt);
             } else {
                 moving = true;
+            }
+        }
+        let home = self.card_rect().unwrap_or_else(|| self.card_home(self.ball.as_ref().map_or(0.0, |b| b.to.w)));
+        if let Some(b) = &mut self.ball {
+            if !b.up() {
+                // Coming back: aim at the card as it is now.
+                b.from = home;
+            }
+            moving |= b.morph.advance(dt);
+            if b.up() {
+                // The orb is alive while it is up.
+                moving = true;
+            } else if b.morph.value() <= 0.001 {
+                self.ball = None;
             }
         }
         moving
@@ -611,14 +752,22 @@ impl View {
 
     /// Screen rectangles that take the pointer. Only the panel: anchors point
     /// at things the user should be able to click through them.
+    /// While the ball is up, only the ball: the rest of the screen is the user's.
     pub fn input_rects(&self) -> Vec<Rect> {
-        self.card_rect().into_iter().collect()
+        match &self.ball {
+            Some(b) if b.up() => vec![b.to],
+            _ => self.card_rect().into_iter().collect(),
+        }
     }
 
     /// Everything drawn this frame, for damage tracking.
     pub fn bounds(&self) -> Option<Rect> {
-        let anchors = self.anchors.iter().map(|d| d.anchor.bounds().inflate(40.0));
-        self.card_rect().map(|r| r.inflate(12.0)).into_iter().chain(anchors).reduce(|a, b| a.union(&b))
+        // A ball at rest in its corner hides the card and the anchors.
+        let card_shows = self.ball.as_ref().is_none_or(|b| b.morph.value() < 1.0 || !b.up());
+        let anchors = self.anchors.iter().filter(|_| card_shows).map(|d| d.anchor.bounds().inflate(40.0));
+        let card = self.card_rect().filter(|_| card_shows).map(|r| r.inflate(12.0));
+        let ball = self.ball_rect().map(|r| r.inflate(4.0));
+        card.into_iter().chain(ball).chain(anchors).reduce(|a, b| a.union(&b))
     }
 
     pub fn anchor_count(&self) -> usize {
@@ -632,6 +781,9 @@ impl View {
 
     /// Press the panel at screen point `(x, y)`.
     pub fn press_at(&mut self, x: f64, y: f64) -> Result<Press, String> {
+        if let Some(b) = self.ball.as_ref().filter(|b| b.up()) {
+            return Ok(if b.to.contains(x, y) { Press::Ball } else { Press::Outside });
+        }
         let (Some(card), Some(panel)) = (self.card_rect().filter(|r| r.contains(x, y)), &mut self.panel) else {
             return Ok(Press::Outside);
         };
@@ -697,12 +849,17 @@ impl View {
         if opacity <= 0.0 {
             return Ok(());
         }
-        let svg = tok::with_light(self.light.value(), || self.anchor_svg(opacity))?;
+        // The card (and what it points at) fades out as it shrinks into the ball.
+        let card_left = self.ball.as_ref().map_or(1.0, |b| 1.0 - b.fade()) as f32;
+        let svg = if card_left > 0.0 { tok::with_light(self.light.value(), || self.anchor_svg(opacity * card_left))? } else { String::new() };
         if !svg.is_empty() {
             paint_svg(&svg, target, Transform::identity())?;
         }
-        if let (Some(rect), Some(panel)) = (self.card_rect(), &mut self.panel) {
-            let alpha = self.card_alpha.value().clamp(0.0, 1.0) as f32;
+        if let Some(b) = &mut self.ball {
+            draw_ball(b, self.clock, opacity, target)?;
+        }
+        if let (Some(rect), Some(panel)) = (self.card_rect().filter(|_| card_left > 0.0), &mut self.panel) {
+            let alpha = self.card_alpha.value().clamp(0.0, 1.0) as f32 * card_left;
             let full = panel.raster()?;
             // Rises 8px into place as it fades in, on whole pixels so text stays sharp.
             let (x, y) = (rect.x.trunc() as f32, (rect.y + f64::from((1.0 - alpha) * 8.0)).trunc() as f32);
@@ -832,6 +989,57 @@ fn luminance(shot: &Pixmap, rect: Option<Rect>) -> f64 {
     sum / f64::from(n.max(1))
 }
 
+/// The ball's dark backdrop, then the orb once the shape is nearly round.
+fn draw_ball(b: &mut BallView, clock: f64, opacity: f32, target: &mut PixmapMut<'_>) -> Result<(), String> {
+    let (shrink, _) = b.phases();
+    let (rect, radius) = b.shape();
+    // The backdrop takes over from the card's own surface as it shrinks.
+    let fill = b.fade() as f32 * opacity;
+    if let Some(path) = rounded_rect(rect, radius) {
+        let mut paint = Paint { anti_alias: true, ..Paint::default() };
+        let (r, g, bl, a) = BALL_FILL;
+        paint.set_color_rgba8(r, g, bl, (a * fill * 255.0) as u8);
+        target.fill_path(&path, &paint, tiny_skia::FillRule::Winding, Transform::identity(), None);
+        let (r, g, bl, a) = BALL_EDGE;
+        paint.set_color_rgba8(r, g, bl, (a * fill * 255.0) as u8);
+        let stroke = tiny_skia::Stroke { width: 1.0, ..tiny_skia::Stroke::default() };
+        if let Some(inner) = rounded_rect(rect.inflate(-0.5), (radius - 0.5).max(0.0)) {
+            target.stroke_path(&inner, &paint, &stroke, Transform::identity(), None);
+        }
+    }
+    let orb_alpha = ((shrink - 0.6) / 0.4).clamp(0.0, 1.0) as f32 * opacity;
+    if orb_alpha <= 0.0 {
+        return Ok(());
+    }
+    let (w, h) = (b.px.width() as usize, b.px.height() as usize);
+    b.orb.render_rgba(clock, b.px.data_mut(), w, h, w * 4).map_err(|e| format!("drawing the orb: {e:?}"))?;
+    let x = rect.x + rect.w / 2.0 - w as f64 / 2.0;
+    let y = rect.y + rect.h / 2.0 - h as f64 / 2.0;
+    let paint = tiny_skia::PixmapPaint { opacity: orb_alpha, quality: FilterQuality::Bilinear, ..tiny_skia::PixmapPaint::default() };
+    target.draw_pixmap(0, 0, b.px.as_ref(), &paint, Transform::from_translate(x as f32, y as f32), None);
+    Ok(())
+}
+
+/// A rectangle with round corners (a circle when `radius` is half the side).
+fn rounded_rect(r: Rect, radius: f64) -> Option<tiny_skia::Path> {
+    let (x, y, w, h) = (r.x as f32, r.y as f32, r.w as f32, r.h as f32);
+    let rad = (radius as f32).min(w / 2.0).min(h / 2.0).max(0.0);
+    // Cubic Bézier handle length for a quarter circle.
+    let k = rad * 0.552_284_8;
+    let mut p = tiny_skia::PathBuilder::new();
+    p.move_to(x + rad, y);
+    p.line_to(x + w - rad, y);
+    p.cubic_to(x + w - rad + k, y, x + w, y + rad - k, x + w, y + rad);
+    p.line_to(x + w, y + h - rad);
+    p.cubic_to(x + w, y + h - rad + k, x + w - rad + k, y + h, x + w - rad, y + h);
+    p.line_to(x + rad, y + h);
+    p.cubic_to(x + rad - k, y + h, x, y + h - rad + k, x, y + h - rad);
+    p.line_to(x, y + rad);
+    p.cubic_to(x, y + rad - k, x + rad - k, y, x + rad, y);
+    p.close();
+    p.finish()
+}
+
 fn skia_rect(r: Rect) -> Option<tiny_skia::Rect> {
     tiny_skia::Rect::from_xywh(r.x as f32, r.y as f32, r.w as f32, r.h as f32)
 }
@@ -851,6 +1059,8 @@ pub enum Press {
     Permit(Permit),
     /// "New chat" on the prompt.
     NewChat,
+    /// The smart ball: open it back into the card.
+    Ball,
 }
 
 #[cfg(test)]
@@ -860,6 +1070,33 @@ mod tests {
 
     fn alpha_at(p: &Pixmap, x: u32, y: u32) -> u8 {
         p.pixel(x, y).unwrap().alpha()
+    }
+
+    #[test]
+    fn the_ball_takes_input_only_on_itself_and_opens_on_click() {
+        let mut v = View::new(1920, 1080);
+        v.set(Card::Thinking { question: "q".into(), progress: None }, vec![]).unwrap();
+        v.settle();
+        let to = Rect { x: 1820.0, y: 980.0, w: 76.0, h: 76.0 };
+        v.collapse(to, OrbState::Working, 56.0, true);
+        assert!(v.ball_up());
+        assert_eq!(v.input_rects(), vec![to], "only the ball catches clicks");
+        for _ in 0..60 {
+            v.advance(1.0 / 60.0);
+        }
+        let (frame, _) = v.frame().unwrap();
+        // Round: the backdrop's centre is drawn, its bounding-box corner is not.
+        assert!(alpha_at(frame, 1858, 1018) > 200);
+        assert_eq!(alpha_at(frame, 1821, 981), 0);
+        assert_eq!(v.press_at(1858.0, 1018.0).unwrap(), Press::Ball);
+        assert_eq!(v.press_at(600.0, 300.0).unwrap(), Press::Outside);
+        v.expand();
+        assert!(!v.ball_up());
+        for _ in 0..90 {
+            v.advance(1.0 / 60.0);
+        }
+        assert!(v.ball_rect().is_none(), "back as the card");
+        assert_eq!(v.input_rects(), v.card_rect().into_iter().collect::<Vec<_>>());
     }
 
     #[test]

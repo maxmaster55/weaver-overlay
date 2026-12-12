@@ -7,9 +7,10 @@ repository = "https://github.com/maxmaster55/weaver-overlay"
 description = "A screen-anchored OpenUI assistant overlay for Linux (X11 and layer-shell Wayland)"
 
 [dependencies]
-openui-lang = { git = "https://github.com/maxmaster55/openui-weaver", rev = "2a14557f54eb7a5a838fdb138807c8eca4b70c6a" }
-openui-native = { git = "https://github.com/maxmaster55/openui-weaver", rev = "2a14557f54eb7a5a838fdb138807c8eca4b70c6a" }
+openui-lang = { git = "https://github.com/maxmaster55/openui-weaver", rev = "a39e7a6cd90cd6b5add54b71f39db8a585c7df36" }
+openui-native = { git = "https://github.com/maxmaster55/openui-weaver", rev = "a39e7a6cd90cd6b5add54b71f39db8a585c7df36" }
 weaver-motion = { git = "https://github.com/maxmaster55/weave-motion" }
+weaver-orbs = { git = "https://github.com/maxmaster55/weaver-orbs", rev = "4cd72f1" }
 resvg = "0.51"
 ureq = { version = "3", features = ["json"] }
 serde_json = { version = "1", features = ["preserve_order"] }

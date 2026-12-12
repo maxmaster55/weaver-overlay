@@ -8,6 +8,7 @@
 pub mod actions;
 pub mod anchors;
 pub mod backend;
+pub mod ball;
 pub mod daemon;
 pub mod exec;
 pub mod headless;

@@ -9,7 +9,7 @@ use resvg::tiny_skia::Pixmap;
 use x11rb::connection::{Connection, RequestConnection};
 use x11rb::protocol::shape::{self, ConnectionExt as _, SK, SO};
 use x11rb::protocol::xproto::{
-    Atom, AtomEnum, ClipOrdering, ColormapAlloc, ConfigureWindowAux, ConnectionExt as _, CreateGCAux,
+    Atom, AtomEnum, ClipOrdering, MapState, ColormapAlloc, ConfigureWindowAux, ConnectionExt as _, CreateGCAux,
     CreateWindowAux, EventMask, GrabMode, GrabStatus, ImageFormat, Keycode, ModMask, PropMode,
     Rectangle, SelectionNotifyEvent, SelectionRequestEvent, StackMode, VisualClass, Window, WindowClass,
     KEY_PRESS_EVENT, KEY_RELEASE_EVENT, BUTTON_PRESS_EVENT, BUTTON_RELEASE_EVENT, MOTION_NOTIFY_EVENT,
@@ -21,7 +21,7 @@ use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
 use x11rb::CURRENT_TIME;
 
-use super::{bgrx_to_pixmap, clamp_damage, rgba_to_bgra, Backend, Control, Input, Rows, Trigger};
+use super::{bgrx_to_pixmap, clamp_damage, rgba_to_bgra, Backend, Control, Desktop, Input, Rows, Trigger};
 use crate::actions::{self, MouseButton, PcAction};
 use crate::anchors::Rect;
 use crate::machine::{Key, Keyboard};
@@ -102,6 +102,7 @@ pub struct X11 {
     escape: Keycode,
     mapped: bool,
     grabbed_keyboard: bool,
+    grabbed_escape: bool,
     max_request: usize,
     atom_clipboard: Atom,
     atom_primary: Atom,
@@ -284,6 +285,7 @@ impl X11 {
             escape,
             mapped: false,
             grabbed_keyboard: false,
+            grabbed_escape: false,
             atom_clipboard,
             atom_primary,
             atom_utf8,
@@ -371,6 +373,10 @@ impl X11 {
     }
 
     fn grab_escape(&mut self, on: bool) -> Result<(), String> {
+        if on == self.grabbed_escape {
+            return Ok(());
+        }
+        self.grabbed_escape = on;
         for mods in lock_variants(ModMask::from(0u16)) {
             if on {
                 self.conn
@@ -420,7 +426,7 @@ impl X11 {
                 Err("X11: could not take the keyboard for the prompt (another program holds a grab)".into())
             }
             Some(Keyboard::Exclusive) => Ok(()),
-            Some(Keyboard::OnDemand) | None if self.grabbed_keyboard => {
+            Some(Keyboard::OnDemand | Keyboard::Passive) | None if self.grabbed_keyboard => {
                 self.conn
                     .ungrab_keyboard(CURRENT_TIME)
                     .map_err(|e| err("ungrab keyboard")(e.to_string()))?;
@@ -429,6 +435,34 @@ impl X11 {
             }
             _ => Ok(()),
         }
+    }
+
+    /// Pointer, mapped top-level windows (`_NET_CLIENT_LIST`) and the active
+    /// window, in root coordinates. A few round trips; no screen capture.
+    fn read_desktop(&self) -> Result<Desktop, String> {
+        let pointer = self.conn.query_pointer(self.root).map_err(|x| format!("query pointer: {x}"))?
+            .reply().map_err(|x| format!("query pointer: {x}"))?;
+        let atom = |name: &[u8]| -> Result<Atom, String> {
+            Ok(self.conn.intern_atom(false, name).map_err(|x| x.to_string())?.reply().map_err(|x| x.to_string())?.atom)
+        };
+        let windows_of = |prop: Atom| -> Result<Vec<Window>, String> {
+            let reply = self.conn.get_property(false, self.root, prop, AtomEnum::WINDOW, 0, 4096)
+                .map_err(|x| x.to_string())?.reply().map_err(|x| x.to_string())?;
+            Ok(reply.value32().map(Iterator::collect).unwrap_or_default())
+        };
+        // A window may vanish between the list and the query: skip it.
+        let rect_of = |w: Window| -> Option<Rect> {
+            let attrs = self.conn.get_window_attributes(w).ok()?.reply().ok()?;
+            if attrs.map_state != MapState::VIEWABLE {
+                return None;
+            }
+            let g = self.conn.get_geometry(w).ok()?.reply().ok()?;
+            let at = self.conn.translate_coordinates(w, self.root, 0, 0).ok()?.reply().ok()?;
+            Some(Rect { x: f64::from(at.dst_x), y: f64::from(at.dst_y), w: f64::from(g.width), h: f64::from(g.height) })
+        };
+        let windows = windows_of(atom(b"_NET_CLIENT_LIST")?)?.into_iter().filter_map(rect_of).collect();
+        let active = windows_of(atom(b"_NET_ACTIVE_WINDOW")?)?.first().copied().filter(|&w| w != 0).and_then(rect_of);
+        Ok(Desktop { windows, pointer: Some((f64::from(pointer.root_x), f64::from(pointer.root_y))), active })
     }
 
     fn sync(&self) -> Result<(), String> {
@@ -509,9 +543,10 @@ impl Backend for X11 {
             self.conn
                 .map_window(self.win)
                 .map_err(|e| err("map")(e.to_string()))?;
-            self.grab_escape(true)?;
             self.mapped = true;
         }
+        // The ball (`Passive`) leaves Escape to the desktop.
+        self.grab_escape(keyboard != Keyboard::Passive)?;
         self.conn
             .configure_window(
                 self.win,
@@ -537,6 +572,17 @@ impl Backend for X11 {
         // the screen.
         std::thread::sleep(super::REPAINT_WAIT);
         Ok(())
+    }
+
+    fn desktop(&mut self) -> Desktop {
+        match self.read_desktop() {
+            Ok(d) => d,
+            Err(e) => {
+                // Only a hint for the ball's corner: say so and use what's known.
+                eprintln!("weaver-overlay: X11 window list for the ball: {e}");
+                Desktop::default()
+            }
+        }
     }
 
     fn present(&mut self, frame: &Pixmap, damage: Rect, input: &[Rect]) -> Result<(), String> {
